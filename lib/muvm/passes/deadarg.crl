@@ -1,0 +1,247 @@
+#[[no_drop_all]]
+// Dead argument elimination — drop function parameters that are never
+// used in the body, and remove the matching operand at every direct
+// call site. Ports the intent of GCC's pass_ccp/dce arg-dead code and
+// LLVM ADCE/DeadArgElim for the common internal-function case.
+//
+// Conservative gates (any one skips the function):
+//   - extern / non-internal linkage / address-taken / entry / naked
+//   - vararg signature
+//   - per-parameter metadata (p<idx>.dereferenceable / .noalias) —
+//     keys are index-based and would need renumbering
+//   - any direct call whose operand count doesn't match nparams+1
+//
+// Signature rewrite touches three parallel structures:
+//   f->args[]      (IrValue* params, printer numbers %0..%nargs-1)
+//   f->paramTypes[] (types, owned by the func — compacted in place)
+//   f->base.type    (tyFunc signature — rebuilt via ctx->tyFunc)
+// plus call->ops[1..] at every call site.
+
+import muvm::irtypes { IrContext, IrModule, IrFunc, IrBlock, IrInst, IrValue, IrValueKind };
+import muvm::irOps { IrOpcode };
+import muvm::irMetadata { funcLinkage, funcIsEntry, funcIsNaked, MetadataSet };
+import muvm::passes::common { gVerbose, PtrIndex };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+const u32 DA_NO_FUNC = 0xFFFFFFFFu;
+
+pub struct DeadArgPass
+{
+    IrContext* ctx;
+    IrModule* modd;
+    PtrIndex fidx;
+    bool* addressTaken;
+    u64 removed;
+
+    DeadArgPass new(IrContext* ctx, IrModule* modulePtr)
+    {
+        return DeadArgPass {
+            .ctx = ctx,
+            .modd = modulePtr,
+            .fidx = PtrIndex::new(),
+            .addressTaken = null,
+            .removed = 0
+        };
+    }
+
+    u32 funcIndex(IrFunc* f)
+    {
+        if (self.fidx.owner != (usize)self.modd)
+            self.fidx.buildPtrs((usize)self.modd, (usize*)self.modd->funcs, self.modd->nfuncs);
+        u32 i = self.fidx.get((usize)f);
+        return i == DA_NO_FUNC ? DA_NO_FUNC : i;
+    }
+
+    // Same definition as ipa_cp: internal linkage only.
+    bool isInternalLinkage(IrFunc* f)
+    {
+        u32 l = funcLinkage(f);
+        return l == 1 || l == 2;
+    }
+
+    // True when the func metadata carries any "p<d>." param-indexed
+    // key — removing a param would silently re-point those attrs.
+    bool hasParamAttrs(IrFunc* f)
+    {
+        if (f == null || f->metadata == null) return false;
+        MetadataSet* m = (MetadataSet*)f->metadata;
+        for (u32 i = 0; i < m->numEntries; i++)
+        {
+            str k = m->entries[i].key;
+            if (k.len < 3) continue;
+            if (k.ptr[0] != 'p') continue;
+            u8 c = k.ptr[1];
+            if (c < '0' || c > '9') continue;
+            if (k.ptr[2] == '.') return true;
+        }
+        return false;
+    }
+
+    void computeAddressTaken()
+    {
+        for (u32 i = 0; i < self.modd->nfuncs; i++) self.addressTaken[i] = false;
+        for (u32 fi = 0; fi < self.modd->nfuncs; fi++)
+        {
+            IrFunc* f = self.modd->funcs[fi];
+            if (f == null || f->isExtern) continue;
+            for (u32 bi = 0; bi < f->nblocks; bi++)
+            {
+                IrBlock* bb = f->blocks[bi];
+                for (u32 ii = 0; ii < bb->ninsts; ii++)
+                {
+                    IrInst* inst = bb->insts[ii];
+                    for (u32 oi = 0; oi < inst->nops; oi++)
+                    {
+                        IrValue* op = inst->ops[oi];
+                        if (op == null || op->kind != IrValueKind::Func) continue;
+                        bool direct = inst->opcode == IrOpcode::Call && oi == 0;
+                        if (direct) continue;
+                        u32 ci = self.funcIndex((IrFunc*)op);
+                        if (ci != DA_NO_FUNC) self.addressTaken[ci] = true;
+                    }
+                }
+            }
+        }
+        for (u32 gi = 0; gi < self.modd->nglobals; gi++)
+        {
+            IrValue* init = self.modd->globals[gi]->initVal;
+            if (init == null || init->kind != IrValueKind::Func) continue;
+            u32 ci = self.funcIndex((IrFunc*)init);
+            if (ci != DA_NO_FUNC) self.addressTaken[ci] = true;
+        }
+    }
+
+    // Remove operand at index k from call (k >= 1). The dropped value
+    // loses this call from its user list.
+    void removeCallOperand(IrInst* call, u32 k)
+    {
+        IrValue* gone = call->ops[k];
+        if (gone != null) gone->removeUser(call);
+        for (u32 j = k; j + 1 < call->nops; j++)
+            call->ops[j] = call->ops[j + 1];
+        call->nops--;
+    }
+
+    // Try to strip dead params from f. Returns true when the signature
+    // changed.
+    bool stripFunc(IrFunc* f, u32 fi)
+    {
+        if (f == null || f->isExtern || f->nblocks == 0) return false;
+        if (!self.isInternalLinkage(f)) return false;
+        if (self.addressTaken[fi]) return false;
+        if (funcIsEntry(f) || funcIsNaked(f)) return false;
+        if (f->base.type != null && f->base.type->isVararg) return false;
+        if (self.hasParamAttrs(f)) return false;
+        u32 np = f->nparams;
+        if (np == 0 || f->args == null || f->paramTypes == null) return false;
+
+        // dead[i] = param i never used in the body
+        bool* dead = alloc<bool>((usize)np);
+        u32 ndead = 0;
+        for (u32 i = 0; i < np; i++)
+        {
+            IrValue* a = f->args[i];
+            dead[i] = (a == null || a->nusers == 0);
+            if (dead[i]) ndead++;
+        }
+        if (ndead == 0)
+        {
+            dealloc<bool>(dead);
+            return false;
+        }
+
+        // verify every direct call site has exactly np+1 operands
+        for (u32 fi2 = 0; fi2 < self.modd->nfuncs; fi2++)
+        {
+            IrFunc* caller = self.modd->funcs[fi2];
+            if (caller == null || caller->isExtern) continue;
+            for (u32 bi = 0; bi < caller->nblocks; bi++)
+            {
+                IrBlock* bb = caller->blocks[bi];
+                for (u32 ii = 0; ii < bb->ninsts; ii++)
+                {
+                    IrInst* inst = bb->insts[ii];
+                    if (inst->opcode != IrOpcode::Call || inst->nops == 0) continue;
+                    IrValue* callee = inst->ops[0];
+                    if (callee == null || callee->kind != IrValueKind::Func) continue;
+                    if ((IrFunc*)callee != f) continue;
+                    if (inst->nops != np + 1)
+                    {
+                        dealloc<bool>(dead);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // rewrite call sites: drop operand (deadIdx+1), descending so
+        // earlier indices stay valid
+        for (u32 fi2 = 0; fi2 < self.modd->nfuncs; fi2++)
+        {
+            IrFunc* caller = self.modd->funcs[fi2];
+            if (caller == null || caller->isExtern) continue;
+            for (u32 bi = 0; bi < caller->nblocks; bi++)
+            {
+                IrBlock* bb = caller->blocks[bi];
+                for (u32 ii = 0; ii < bb->ninsts; ii++)
+                {
+                    IrInst* inst = bb->insts[ii];
+                    if (inst->opcode != IrOpcode::Call || inst->nops == 0) continue;
+                    IrValue* callee = inst->ops[0];
+                    if (callee == null || callee->kind != IrValueKind::Func) continue;
+                    if ((IrFunc*)callee != f) continue;
+                    for (u32 d = np; d > 0; d--)
+                        if (dead[d - 1]) self.removeCallOperand(inst, d);
+                }
+            }
+        }
+
+        // compact the func's own arg/type arrays in place (the func owns
+        // the paramTypes allocation — shift survivors down, keep cap)
+        u32 w = 0;
+        for (u32 i = 0; i < np; i++)
+        {
+            if (dead[i]) continue;
+            f->args[w] = f->args[i];
+            f->paramTypes[w] = f->paramTypes[i];
+            w++;
+        }
+        f->nargs = w;
+        f->nparams = w;
+        if (f->base.type != null)
+            f->base.type = self.ctx->tyFunc(f->retType, f->paramTypes, w, false);
+
+        self.removed = self.removed + (u64)ndead;
+        if (gVerbose)
+            eprintln("deadarg: {} dropped {} param(s)", f->base.name, ndead);
+        dealloc<bool>(dead);
+        return true;
+    }
+
+    bool run()
+    {
+        if (self.modd == null || self.modd->nfuncs == 0) return false;
+        self.addressTaken = alloc<bool>((usize)self.modd->nfuncs);
+        self.computeAddressTaken();
+        bool changed = false;
+        for (u32 i = 0; i < self.modd->nfuncs; i++)
+        {
+            IrFunc* f = self.modd->funcs[i];
+            if (f == null || f->isExtern) continue;
+            if (self.stripFunc(f, i)) changed = true;
+        }
+        dealloc<bool>(self.addressTaken);
+        self.addressTaken = null;
+        if (gVerbose && self.removed > 0)
+            eprintln("deadarg: {} arg(s) removed", self.removed);
+        return changed;
+    }
+}
+
+pub bool muvmPassDeadArgModule(IrModule* modd, IrContext* ctx)
+{
+    if (modd == null || ctx == null) return false;
+    DeadArgPass pass = DeadArgPass::new(ctx, modd);
+    return pass.run();
+}
