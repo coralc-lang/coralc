@@ -1,0 +1,268 @@
+#[[no_drop_all]]
+// Sink — move pure computations toward their uses.
+//
+// GCC pass_sink_code / LLVM GVN-sink + loop-sink subset.
+//
+// Two rewrites, both preserving the "executes iff the original block
+// executes" invariant:
+//
+//   1. same-block: a speculate-safe pure inst slides down to just
+//      before its last same-block use (or the terminator). Shorter
+//      live range, more room for DCE/folding.
+//   2. single-edge: if every use of an inst in block B lives in block
+//      S, where B unconditionally branches to S and S's only
+//      predecessor is B, the inst moves to the top of S (after phis).
+//      B dominates S, so operand defs in B stay valid; defs inside S
+//      must be phis (they precede the insertion point).
+//
+// Candidate set = the PRE speculate-safe set: non-trapping pure ops.
+// Loads, calls, stores, atomics, div/rem, fdiv/fsqrt, phi and
+// terminators never move.
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode, irOpcodeIsCommutative };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeDominates };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+pub struct SinkPass
+{
+    IrContext* ctx;
+    IrDomTree* dt;
+    u64 moved;
+
+    SinkPass new(IrContext* ctx)
+    {
+        return SinkPass { .ctx = ctx, .dt = null, .moved = 0 };
+    }
+
+    // speculate-safe pure ops (same set as pre.crl's isCandidate —
+    // non-trapping, no memory, no side effects)
+    bool isCandidate(IrInst* inst)
+    {
+        switch (inst->opcode)
+        {
+            IrOpcode::Add | IrOpcode::Sub | IrOpcode::Mul |
+            IrOpcode::MulHi | IrOpcode::SMulHi |
+            IrOpcode::And | IrOpcode::Or  | IrOpcode::Xor |
+            IrOpcode::Shl | IrOpcode::Ashr | IrOpcode::Lshr |
+            IrOpcode::Rotl | IrOpcode::Rotr |
+            IrOpcode::SMin | IrOpcode::SMax | IrOpcode::UMin | IrOpcode::UMax |
+            IrOpcode::Neg | IrOpcode::Not |
+            IrOpcode::Bswap | IrOpcode::CtPop | IrOpcode::CtLz | IrOpcode::CtTz |
+            IrOpcode::Abs | IrOpcode::FAbs |
+            IrOpcode::FAdd | IrOpcode::FSub | IrOpcode::FMul |
+            IrOpcode::ICmp | IrOpcode::FCmp |
+            IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext |
+            IrOpcode::FpTrunc | IrOpcode::FpExt |
+            IrOpcode::FpToSi | IrOpcode::SiToFp | IrOpcode::FpToUi | IrOpcode::UiToFp |
+            IrOpcode::Bitcast | IrOpcode::Gep | IrOpcode::Select |
+            IrOpcode::Fma => {
+                return inst->base.type != null && inst->nops > 0;
+            },
+            else => { return false; }
+        }
+    }
+
+    // position of inst within its parent block, or 0xFFFFFFFF
+    u32 posInBlock(IrInst* inst)
+    {
+        IrBlock* b = inst->parent;
+        if (b == null) return 0xFFFFFFFF;
+        for (u32 i = 0; i < b->ninsts; i++)
+            if (b->insts[i] == inst) return i;
+        return 0xFFFFFFFF;
+    }
+
+    // move inst DOWN within its block: insts[src+1..dst] shift one
+    // slot earlier, inst lands at dst. Requires dst > src.
+    void moveDown(IrBlock* b, u32 src, u32 dst)
+    {
+        IrInst* inst = b->insts[src];
+        for (u32 j = src; j < dst; j++)
+            b->insts[j] = b->insts[j + 1];
+        b->insts[dst] = inst;
+    }
+
+    // ---- rewrite 1: same-block sink --------------------------------------
+    // Slide a candidate down to just before its last same-block use
+    // (or the last non-terminator slot when all uses are cross-block /
+    // in the terminator). Downward moves never violate operand
+    // dominance: every inst between src and dst shifts one slot earlier,
+    // so defs stay ahead of the sunk inst.
+    void sinkInBlock(IrBlock* bb)
+    {
+        if (bb->ninsts < 3) return;
+        u32 n = bb->ninsts;
+        for (u32 i = 0; i + 1 < n; i++)   // skip terminator at n-1
+        {
+            IrInst* inst = bb->insts[i];
+            if (inst == null || !self.isCandidate(inst)) continue;
+
+            // first same-block use position: the def may sink to just
+            // before it, never past any user. With no local uses the
+            // terminator slot is the bound.
+            u32 firstUse = 0;
+            bool anyLocal = false;
+            for (u32 ui = 0; ui < inst->base.nusers; ui++)
+            {
+                IrInst* u = inst->base.users[ui];
+                if (u == null || u->parent != bb) continue;
+                for (u32 p = 0; p < bb->ninsts; p++)
+                    if (bb->insts[p] == u && (!anyLocal || p < firstUse))
+                    {
+                        firstUse = p;
+                        anyLocal = true;
+                        break;
+                    }
+            }
+            if (!anyLocal) firstUse = n - 1;
+            // land immediately before the first use: moveDown shifts
+            // insts[src+1..dst] down one slot, so dst = firstUse - 1
+            // leaves the use at firstUse with the def just ahead of it.
+            if (firstUse == 0) continue;
+            u32 dst = firstUse - 1;
+            if (dst <= i) continue;        // already at/past the bound
+            if (dst >= n - 1) dst = n - 2; // never displace the terminator
+            if (dst <= i) continue;
+            // never pass another candidate: candidate relative order is
+            // the termination argument — two candidates sharing a sink
+            // target would otherwise leapfrog forever.
+            bool blocked = false;
+            for (u32 j = i + 1; j <= dst; j++)
+            {
+                IrInst* mid = bb->insts[j];
+                if (mid != null && self.isCandidate(mid)) { blocked = true; break; }
+            }
+            if (blocked) continue;
+            self.moveDown(bb, i, dst);
+            self.moved++;
+        }
+    }
+
+    // ---- rewrite 2: single-edge cross-block sink --------------------------
+    // inst in B, ALL uses in S; B -br-> S unconditional; S npreds==1.
+    // Move inst to top of S after phis. Operand defs must remain
+    // available: defs in B fine (B dominates S), defs in S must be
+    // phis, defs elsewhere must dominate S.
+    void sinkAcross(IrBlock* bb)
+    {
+        if (bb->nsuccs != 1) return;
+        IrInst* term = bb->insts[bb->ninsts - 1];
+        if (term == null || term->opcode != IrOpcode::Br) return;
+        IrBlock* S = bb->succs[0];
+        if (S == null || S == bb) return;
+        if (S->npreds != 1 || S->preds == null || S->preds[0] != bb) return;
+        // insertion point in S: after leading phi insts
+        u32 insIdx = 0;
+        while (insIdx < S->ninsts && S->insts[insIdx] != null &&
+               S->insts[insIdx]->opcode == IrOpcode::Phi)
+            insIdx++;
+        if (insIdx >= S->ninsts) return;   // S is all phis + terminator?
+
+        for (u32 i = 0; i + 1 < bb->ninsts; i++)
+        {
+            IrInst* inst = bb->insts[i];
+            if (inst == null || !self.isCandidate(inst)) continue;
+            if (inst->base.nusers == 0) continue;
+            // every user must live in S and not be a phi (edge use
+            // would break: the value must dominate B's terminator)
+            bool ok = true;
+            for (u32 ui = 0; ui < inst->base.nusers; ui++)
+            {
+                IrInst* u = inst->base.users[ui];
+                if (u == null || u->parent != S ||
+                    u->opcode == IrOpcode::Phi)
+                { ok = false; break; }
+            }
+            if (!ok) continue;
+            // operand availability at top of S
+            for (u32 k = 0; k < inst->nops; k++)
+            {
+                IrValue* op = inst->ops[k];
+                if (op == null || op->kind != IrValueKind::Inst) continue;
+                IrInst* def = (IrInst*)op;
+                IrBlock* db = def->parent;
+                if (db == null) { ok = false; break; }
+                if (db == S)
+                {
+                    // available iff it precedes the insertion frontier:
+                    // phis always do; anything else must sit before
+                    // insIdx (covers defs sunk here earlier this pass)
+                    if (def->opcode == IrOpcode::Phi) continue;
+                    u32 dp = self.posInBlock(def);
+                    if (dp != 0xFFFFFFFF && dp < insIdx) continue;
+                    ok = false; break;
+                }
+                if (db == bb) continue;      // B dominates S (npreds==1)
+                if (!irDomtreeDominates(self.dt, db, S)) { ok = false; break; }
+            }
+            if (!ok) continue;
+            // move: detach from bb, insert into S at insIdx
+            inst->detach();
+            // shift S insts right and insert
+            if (S->ninsts >= S->capInsts)
+            {
+                u32 nc = S->capInsts ? S->capInsts * 2 : 8;
+                IrInst** ni = alloc<IrInst*>((usize)nc);
+                for (u32 x = 0; x < S->ninsts; x++) ni[x] = S->insts[x];
+                dealloc<IrInst*>(S->insts);
+                S->insts = ni;
+                S->capInsts = nc;
+            }
+            for (u32 x = S->ninsts; x > insIdx; x--)
+                S->insts[x] = S->insts[x - 1];
+            S->insts[insIdx] = inst;
+            S->ninsts++;
+            inst->parent = S;
+            insIdx++;
+            // indices in bb shifted — rescan from same i
+            i--;
+            self.moved++;
+        }
+    }
+
+    void processBlock(IrBlock* bb)
+    {
+        self.sinkInBlock(bb);
+        self.sinkAcross(bb);
+    }
+
+    bool run(IrFunc* func)
+    {
+        if (func == null || func->nblocks == 0) return false;
+        self.dt = irDomtreeNew(func);
+        if (self.dt == null) return false;
+        // iterate: a cross-block move can enable another (chain sinks);
+        // cap iterations for safety — each move strictly decreases the
+        // "distance" of a def from its uses.
+        u32 rounds = 0;
+        bool again = true;
+        while (again && rounds < 8)
+        {
+            again = false;
+            u64 before = self.moved;
+            for (u32 bi = 0; bi < func->nblocks; bi++)
+            {
+                IrBlock* bb = func->blocks[bi];
+                if (bb != null) self.processBlock(bb);
+            }
+            if (self.moved > before) again = true;
+            rounds++;
+        }
+        irDomtreeFree(self.dt);
+        self.dt = null;
+        if (gVerbose && self.moved > 0)
+            eprintln("sink: {} inst(s) moved", self.moved);
+        return self.moved > 0;
+    }
+}
+
+pub bool muvmPassSink(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    SinkPass pass = SinkPass::new(ctx);
+    return pass.run(func);
+}
