@@ -266,7 +266,7 @@ pub struct LoopUnswitchPass
             if (pre == null) continue;
             IrInst* cand = self.findCandidate(lp, pre, dt);
             if (cand == null) continue;
-            if (self.doUnswitch(lp, func, cand, pre))
+            if (self.doUnswitch(lp, func, cand, pre, dt))
             {
                 changed = true;
                 self.unswitches++;
@@ -281,10 +281,109 @@ pub struct LoopUnswitchPass
 
     // The transform. `condTerm` is the in-loop cond_br chosen for
     // specialization; `pre` is the bare preheader block.
-    bool doUnswitch(IrLoop* lp, IrFunc* func, IrInst* condTerm, IrBlock* pre)
+    bool doUnswitch(IrLoop* lp, IrFunc* func, IrInst* condTerm, IrBlock* pre, IrDomTree* dt)
     {
         IrBlock* header = lp->header;
         u32 nb = lp->nblocks;
+
+        // ---- exit-value analysis (pre-transform) ----
+        // In-loop values referenced from outside the loop in positions
+        // the exit-phi patch below does not cover — plain operands and
+        // phi value slots whose pred lies outside the loop — would be
+        // read on the clone's exit edges with no reaching def. Each such
+        // use must be dominated by a loop exit block (at most one can
+        // dominate a given block: two exits are incomparable, and the
+        // deeper one's in-loop pred could not route through the other),
+        // and that exit's preds must all be in-loop so a fresh phi can
+        // merge original and cloned values one pair per edge.
+        u32 capU = 16;
+        for (u32 bi2 = 0; bi2 < func->nblocks; bi2++)
+        {
+            IrBlock* fb = func->blocks[bi2];
+            if (fb == null || self.isInLoop(lp, fb)) continue;
+            for (u32 ii = 0; ii < fb->ninsts; ii++) capU += fb->insts[ii]->nops + 1;
+        }
+        IrValue** uVal = alloc<IrValue*>((usize)capU);
+        IrInst** uInst = alloc<IrInst*>((usize)capU);
+        u32* uSlot = alloc<u32>((usize)capU);
+        IrBlock** uExit = alloc<IrBlock*>((usize)capU);
+        u32 nUse = 0;
+        u32 capX = 8;
+        for (u32 bi = 0; bi < nb; bi++) capX += lp->blocks[bi]->nsuccs;
+        IrBlock** exits = alloc<IrBlock*>((usize)capX);
+        bool* xclean = alloc<bool>((usize)capX);
+        u32 nExits = 0;
+        for (u32 bi = 0; bi < nb; bi++)
+        {
+            IrBlock* ob = lp->blocks[bi];
+            for (u32 sj = 0; sj < ob->nsuccs; sj++)
+            {
+                IrBlock* e = ob->succs[sj];
+                if (e == null || self.isInLoop(lp, e)) continue;
+                bool seen = false;
+                for (u32 x = 0; x < nExits; x++)
+                    if (exits[x] == e) { seen = true; break; }
+                if (seen) continue;
+                exits[nExits] = e;
+                bool clean = true;
+                for (u32 pi = 0; pi < e->npreds; pi++)
+                    if (!self.isInLoop(lp, e->preds[pi])) { clean = false; break; }
+                xclean[nExits] = clean;
+                nExits++;
+            }
+        }
+        bool feas = dt != null;
+        for (u32 bi2 = 0; bi2 < func->nblocks && feas; bi2++)
+        {
+            IrBlock* fb = func->blocks[bi2];
+            if (fb == null || self.isInLoop(lp, fb)) continue;
+            for (u32 ii = 0; ii < fb->ninsts && feas; ii++)
+            {
+                IrInst* ui = fb->insts[ii];
+                bool isPhi = ui->opcode == IrOpcode::Phi;
+                for (u32 oi = 0; oi < ui->nops; oi++)
+                {
+                    if (isPhi && (oi & 1) == 1) continue;
+                    IrValue* op = ui->ops[oi];
+                    if (op == null || op->kind != IrValueKind::Inst) continue;
+                    IrInst* di = (IrInst*)op;
+                    IrBlock* def = di->parent;
+                    if (def == null || !self.isInLoop(lp, def)) continue;
+                    // phi pair-values with an in-loop pred are already
+                    // covered by the clone-pair append during transform
+                    IrBlock* ctx = fb;
+                    if (isPhi)
+                    {
+                        IrValue* pv = ui->ops[oi + 1];
+                        if (pv != null && pv->kind == IrValueKind::Block &&
+                            self.isInLoop(lp, (IrBlock*)pv)) continue;
+                        ctx = (IrBlock*)pv;
+                    }
+                    u32 dx = 0xFFFFFFFF;
+                    for (u32 x = 0; x < nExits; x++)
+                        if (irDomtreeDominates(dt, exits[x], ctx)) { dx = x; break; }
+                    if (dx == 0xFFFFFFFF || !xclean[dx]) { feas = false; break; }
+                    uVal[nUse] = op;
+                    uInst[nUse] = ui;
+                    uSlot[nUse] = oi;
+                    uExit[nUse] = exits[dx];
+                    nUse++;
+                }
+            }
+        }
+        if (!feas)
+        {
+            dealloc<IrValue*>(uVal);
+            dealloc<IrInst*>(uInst);
+            dealloc<u32>(uSlot);
+            dealloc<IrBlock*>(uExit);
+            dealloc<IrBlock*>(exits);
+            dealloc<bool>(xclean);
+            return false;
+        }
+
+        dealloc<IrBlock*>(exits);
+        dealloc<bool>(xclean);
 
         // dispatch blocks: true arm keeps the original loop, false arm
         // enters the clone. Created before cloning so phi-pred remapping
@@ -498,6 +597,69 @@ pub struct LoopUnswitchPass
                 }
             }
         }
+
+        // Materialize exit phis for the recorded out-of-loop uses: one
+        // phi per (in-loop value, dominating exit) pair, one operand
+        // pair per current pred of that exit — the original loop block
+        // carries V itself, its clone carries the remapped clone value.
+        // Every pred of a needed exit was verified in-loop pre-transform
+        // and the transform only ever adds the corresponding clones, so
+        // the two cases below are exhaustive.
+        {
+            IrValue** mVal = alloc<IrValue*>((usize)(nUse > 0 ? nUse : 1));
+            IrBlock** mExt = alloc<IrBlock*>((usize)(nUse > 0 ? nUse : 1));
+            IrInst** mPhi = alloc<IrInst*>((usize)(nUse > 0 ? nUse : 1));
+            u32 nMap = 0;
+            for (u32 u = 0; u < nUse; u++)
+            {
+                IrValue* V = uVal[u];
+                IrBlock* e = uExit[u];
+                IrInst* np = null;
+                for (u32 m = 0; m < nMap; m++)
+                    if (mVal[m] == V && mExt[m] == e) { np = mPhi[m]; break; }
+                if (np == null)
+                {
+                    u32 pn = e->npreds * 2;
+                    IrValue** pops = alloc<IrValue*>((usize)(pn > 0 ? pn : 2));
+                    u32 pi2 = 0;
+                    for (u32 pi = 0; pi < e->npreds; pi++)
+                    {
+                        IrBlock* p = e->preds[pi];
+                        IrValue* vv = self.isInLoop(lp, p) ? V : self.remapVal(V, &vm);
+                        pops[pi2++] = vv;
+                        pops[pi2++] = &p->base;
+                    }
+                    np = self.ctx->createInst(IrOpcode::Phi, V->type, pops, pi2, 0, 0);
+                    for (u32 q = 0; q < pi2; q++)
+                        if (pops[q] != null) pops[q]->addUser(np);
+                    dealloc<IrValue*>(pops);
+                    IrInst* anchor = null;
+                    for (u32 ii = 0; ii < e->ninsts; ii++)
+                        if (e->insts[ii]->opcode != IrOpcode::Phi) { anchor = e->insts[ii]; break; }
+                    if (anchor != null) e->insertBefore(np, anchor);
+                    else e->addInst(np);
+                    mVal[nMap] = V;
+                    mExt[nMap] = e;
+                    mPhi[nMap] = np;
+                    nMap++;
+                }
+                IrInst* ui = uInst[u];
+                u32 oi = uSlot[u];
+                if (ui->ops[oi] == V)
+                {
+                    V->removeUser(ui);
+                    np->base.addUser(ui);
+                    ui->ops[oi] = &np->base;
+                }
+            }
+            dealloc<IrValue*>(mVal);
+            dealloc<IrBlock*>(mExt);
+            dealloc<IrInst*>(mPhi);
+        }
+        dealloc<IrValue*>(uVal);
+        dealloc<IrInst*>(uInst);
+        dealloc<u32>(uSlot);
+        dealloc<IrBlock*>(uExit);
 
         vm.free();
         dealloc<IrBlock*>(cblks);
