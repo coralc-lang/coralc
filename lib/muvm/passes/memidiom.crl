@@ -1,0 +1,530 @@
+#[[no_drop_all]]
+// Loop memset/memcpy idiom: a counted loop that stores a loop-invariant
+// value (memset) or copies load->store at unit stride (memcpy) over
+// consecutive elements collapses to a call to the matching
+// __muvm_intrinsic_* helper. GCC recognizes the same idioms in
+// pass_loop_distribution; LLVM in LoopIdiomRecognize.
+//
+// Recognized shape (natural loop, single exit, init 0 / step 1):
+//   preheader: br header
+//   header:    %iv = phi [0, pre], [%iv1, latch]
+//              %c  = icmp ult %iv, %n        ; %n loop-invariant
+//              cond_br %c, body, exit
+//   body:      %p  = gep %base, %iv
+//              store ty %v, ptr %p        (memset: %v invariant)
+//              %l  = gep %src,  %iv
+//              %w  = load ty, ptr %l      (memcpy only)
+//              store ty %w, ptr %p
+//              %iv1 = add %iv, 1
+//              br header
+//   exit: no phis
+//
+// The preheader is redirected to `call intrinsic; br exit`; the dead
+// loop is left for adce/simplifycfg. memcpy uses the forward-copy
+// intrinsic — it has the same per-element read-then-write order as the
+// source loop, so even overlapping ranges behave identically.
+//
+// v1 restrictions (any violation -> leave the loop alone):
+//   - iv init ConstInt 0, step ConstInt 1, exit test `icmp ult iv, n`
+//     (or `uge` with the condbr arms swapped); n loop-invariant
+//   - exactly one Store; memcpy adds exactly one Load of the same
+//     element type; every other inst is phi/gep/icmp/br/condbr/add or
+//     an invariant-operand cast
+//   - gep indices are the iv itself (unit stride, contiguous bytes)
+//   - single out-of-loop successor (the exit), which has no phis
+//   - no use of any loop-defined value outside the loop
+//   - the header's only outside predecessor is the preheader
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode, IrICmpPred };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, IrModule };
+import muvm::irBuilder { IrBuilder };
+import muvm::intrinsics { irEnsureIntrinsics };
+import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+pub struct MemIdiomPass
+{
+    IrContext* ctx;
+    IrModule* mod;
+    u32 changed;
+
+    MemIdiomPass new(IrContext* c, IrModule* m)
+    {
+        return MemIdiomPass { .ctx = c, .mod = m, .changed = 0 };
+    }
+
+    bool isInLoop(IrLoop* lp, IrBlock* b)
+    {
+        for (u32 i = 0; i < lp->nblocks; i++)
+            if (lp->blocks[i] == b) return true;
+        return false;
+    }
+
+    // value usable outside the loop: const/arg/global, or defined in
+    // a block that is not part of lp
+    bool isInvariant(IrLoop* lp, IrValue* v)
+    {
+        if (v == null) return false;
+        if (v->kind == IrValueKind::ConstInt ||
+            v->kind == IrValueKind::ConstFloat ||
+            v->kind == IrValueKind::Arg ||
+            v->kind == IrValueKind::Global) return true;
+        if (v->kind != IrValueKind::Inst) return false;
+        IrInst* d = (IrInst*)v;
+        if (d->parent == null || d->parent->parent == null) return true;
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+            if (lp->blocks[bi] == d->parent) return false;
+        return true;
+    }
+
+    // int type byte width, 0 when not a plain int
+    u32 intBytes(IrType* t)
+    {
+        if (t == null || t->kind != IrTypeKind::Int) return 0;
+        if (t->width == 0 || (t->width % 8) != 0) return 0;
+        return t->width / 8;
+    }
+
+    /* byte stride of a single-index gep's index operand, matching
+     * gepConstOffset: Array/Vector/Ptr pointees scale by element size,
+     * scalar pointees and bare ptr are raw byte offsets */
+    u32 gepIndexStride(IrInst* gep)
+    {
+        IrType* bt = gep->ops[0] != null ? gep->ops[0]->type : null;
+        IrType* t = null;
+        if (bt != null && bt->kind == IrTypeKind::Ptr) t = bt->elem;
+        else t = bt;
+        if (t == null) return 1;
+        if (t->kind == IrTypeKind::Array || t->kind == IrTypeKind::Vector ||
+            t->kind == IrTypeKind::Ptr)
+        {
+            if (t->elem == null) return 0;
+            return self.ctx->irTypeSizeOf(t->elem);
+        }
+        return 1;
+    }
+
+    // the single outside predecessor of the whole loop must be one
+    // block ending in `br header`; returns it or null
+    IrBlock* findPreheader(IrFunc* func, IrLoop* lp)
+    {
+        IrBlock* pre = null;
+        for (u32 bi = 0; bi < func->nblocks; bi++)
+        {
+            IrBlock* b = func->blocks[bi];
+            if (b == null || self.isInLoop(lp, b)) continue;
+            for (u32 si = 0; si < b->nsuccs; si++)
+            {
+                if (!self.isInLoop(lp, b->succs[si])) continue;
+                /* outside edge into the loop — must target the header
+                 * and come from the same single block every time */
+                if (b->succs[si] != lp->header) return null;
+                if (pre != null && pre != b) return null;
+                pre = b;
+            }
+        }
+        if (pre == null) return null;
+        IrInst* tm = pre->terminator();
+        if (tm == null || tm->opcode != IrOpcode::Br || tm->nops < 1) return null;
+        if (tm->ops[0] != (IrValue*)lp->header) return null;
+        return pre;
+    }
+
+    // Try to match lp as a memset/memcpy loop. On success emits the
+    // intrinsic call in the preheader, retargets it to the exit, and
+    // returns true. `isMemcpy` selects which shape was matched.
+    bool tryLoop(IrFunc* func, IrLoop* lp, bool isMemcpy)
+    {
+        IrBlock* pre = self.findPreheader(func, lp);
+        if (pre == null) return false;
+
+        IrInst* ivPhi = null;
+        IrInst* ivNext = null;
+        IrInst* exitCmp = null;
+        IrInst* exitBr = null;
+        IrInst* store = null;
+        IrInst* load = null;
+        u32 nGep = 0;
+        IrBlock* exitBlock = null;
+        bool bad = false;
+
+        for (u32 bi = 0; bi < lp->nblocks && !bad; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts && !bad; ii++)
+            {
+                IrInst* inst = b->insts[ii];
+                switch (inst->opcode)
+                {
+                    IrOpcode::Phi => {
+                        /* the only phi allowed is the unit-step iv:
+                         * [0, outside], [%iv1, inside] */
+                        if (ivPhi != null) { bad = true; break; }
+                        if (inst->nops != 4) { bad = true; break; }
+                        IrValue* v0 = inst->ops[0];
+                        IrValue* v1 = inst->ops[2];
+                        IrBlock* p0 = (IrBlock*)inst->ops[1];
+                        IrBlock* p1 = (IrBlock*)inst->ops[3];
+                        if (v0 == null || v0->kind != IrValueKind::ConstInt ||
+                            v0->valData != 0) { bad = true; break; }
+                        bool o0 = p0 != null && !self.isInLoop(lp, p0);
+                        bool o1 = p1 != null && !self.isInLoop(lp, p1);
+                        if (o0 == o1) { bad = true; break; } /* need exactly one outside pred */
+                        IrValue* nxt = o0 ? v1 : v0;
+                        IrBlock* inPred = o0 ? p1 : p0;
+                        if (nxt == null || nxt->kind != IrValueKind::Inst ||
+                            inPred == null || !self.isInLoop(lp, inPred)) { bad = true; break; }
+                        IrInst* ni = (IrInst*)nxt;
+                        if (ni->opcode != IrOpcode::Add || ni->nops != 2) { bad = true; break; }
+                        /* add iv,1 — either operand order */
+                        bool okAdd = false;
+                        for (u32 ai = 0; ai < 2; ai++)
+                        {
+                            IrValue* a = ni->ops[ai];
+                            IrValue* c = ni->ops[1 - ai];
+                            if (a == (IrValue*)inst && c != null &&
+                                c->kind == IrValueKind::ConstInt && c->valData == 1)
+                                okAdd = true;
+                        }
+                        if (!okAdd) { bad = true; break; }
+                        ivPhi = inst;
+                        ivNext = ni;
+                    },
+                    IrOpcode::Gep => {
+                        /* only iv-indexed single-index geps */
+                        if (inst->nops != 2 || inst->ops[1] != (IrValue*)ivPhi) { bad = true; break; }
+                        nGep++;
+                    },
+                    IrOpcode::Load => {
+                        if (isMemcpy && load == null) { load = inst; }
+                        else { bad = true; }
+                    },
+                    IrOpcode::Store => {
+                        if (store == null) { store = inst; }
+                        else { bad = true; }
+                    },
+                    IrOpcode::Add => {
+                        /* only the iv update may be an add */
+                        if (inst != ivNext) { bad = true; }
+                    },
+                    IrOpcode::ICmp => {
+                        if (exitCmp != null) { bad = true; break; }
+                        exitCmp = inst;
+                    },
+                    IrOpcode::CondBr => {
+                        if (exitBr != null) { bad = true; break; }
+                        exitBr = inst;
+                    },
+                    IrOpcode::Br => {},
+                    IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext |
+                    IrOpcode::Bitcast => {
+                        /* casts are fine only when their operand is
+                         * loop-invariant (e.g. fill-value narrowing) */
+                        if (inst->nops < 1 || !self.isInvariant(lp, inst->ops[0])) { bad = true; }
+                    },
+                    else => { bad = true; },
+                }
+            }
+        }
+        if (bad || ivPhi == null || exitCmp == null || exitBr == null ||
+            store == null || nGep == 0) return false;
+
+        /* exactly one iv-indexed gep for memset; two for memcpy
+         * (dst + src) — extra geps were rejected above only if not
+         * iv-indexed, so count must match the pattern */
+        if (isMemcpy)
+        {
+            if (load == null || nGep != 2) return false;
+        }
+        else
+        {
+            if (load != null || nGep != 1) return false;
+        }
+
+        /* exit test: icmp ult iv, bound feeding the condbr; continue
+         * on true for Ult, on false for Uge (swapped arms) */
+        IrICmpPred cp = exitCmp->icmpPred;
+        bool contOnTrue;
+        if (cp == IrICmpPred::Ult && exitCmp->nops == 2 &&
+            exitCmp->ops[0] == (IrValue*)ivPhi)
+        {
+            contOnTrue = true;
+        }
+        else if (cp == IrICmpPred::Uge && exitCmp->nops == 2 &&
+                 exitCmp->ops[0] == (IrValue*)ivPhi)
+        {
+            contOnTrue = false;
+        }
+        else return false;
+
+        IrValue* bound = exitCmp->ops[1];
+        if (!self.isInvariant(lp, bound)) return false;
+
+        if (exitBr->nops != 3 || exitBr->ops[0] != (IrValue*)exitCmp) return false;
+        IrBlock* tT = (IrBlock*)exitBr->ops[1];
+        IrBlock* tF = (IrBlock*)exitBr->ops[2];
+        if (tT == null || tF == null) return false;
+        bool tIn = self.isInLoop(lp, tT);
+        bool fIn = self.isInLoop(lp, tF);
+        if (tIn == fIn) return false; /* need exactly one in-loop arm */
+        if (contOnTrue != tIn) return false; /* arms must match pred sense */
+        exitBlock = contOnTrue ? tF : tT;
+        if (self.isInLoop(lp, exitBlock)) return false;
+
+        /* every out-of-loop terminator target must be this exit */
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            IrInst* tm = b->terminator();
+            if (tm == null) continue;
+            for (u32 oi = 0; oi < tm->nops; oi++)
+            {
+                IrValue* op = tm->ops[oi];
+                if (op == null || op->kind != IrValueKind::Block) continue;
+                IrBlock* tb = (IrBlock*)op;
+                if (!self.isInLoop(lp, tb) && tb != exitBlock) return false;
+            }
+        }
+
+        /* exit block must have no phis — a bypassed edge has no
+         * value to feed them (phis are always the block prefix) */
+        for (u32 ei = 0; ei < exitBlock->ninsts; ei++)
+        {
+            if (exitBlock->insts[ei]->opcode != IrOpcode::Phi) break;
+            return false;
+        }
+
+        /* no use of a loop-defined value outside the loop */
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* inst = b->insts[ii];
+                IrValue* dv = &inst->base;
+                for (u32 ui = 0; ui < dv->nusers; ui++)
+                {
+                    IrInst* user = dv->users[ui];
+                    if (user == null || user->parent == null) continue;
+                    if (!self.isInLoop(lp, user->parent)) return false;
+                }
+            }
+        }
+
+        /* ---- shape checks on the memory ops ---- */
+        /* store ptr must be an iv-indexed gep; collect gep bases */
+        IrInst* storeGep = null;
+        IrInst* srcGep = null;
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* g = b->insts[ii];
+                if (g->opcode != IrOpcode::Gep) continue;
+                if (store->ops[1] == (IrValue*)g) storeGep = g;
+                if (isMemcpy && load != null && load->ops[0] == (IrValue*)g) srcGep = g;
+            }
+        }
+        if (storeGep == null) return false;
+        if (isMemcpy && srcGep == null) return false;
+        if (isMemcpy && storeGep == srcGep) return false; /* dst==src copy is a no-op anyway; be safe */
+
+        /* element size: gep pointee size must equal the access size */
+        u32 elemBytes = 0;
+        if (isMemcpy)
+        {
+            u32 lb = self.intBytes(load->base.type);
+            u32 sb = self.intBytes(store->ops[0]->type);
+            if (lb == 0 || lb != sb || lb > 16) return false;
+            elemBytes = lb;
+        }
+        else
+        {
+            u32 sb = self.intBytes(store->ops[0]->type);
+            if (sb == 0 || sb > 16) return false;
+            elemBytes = sb;
+        }
+        /* contiguity: the per-iteration byte stride must equal the
+         * access size, otherwise the loop writes gaps or overlaps that
+         * no flat memset/memcpy call can express */
+        if (self.gepIndexStride(storeGep) != elemBytes) return false;
+        if (isMemcpy && self.gepIndexStride(srcGep) != elemBytes) return false;
+
+        /* memset: stored value invariant, possibly through invariant
+         * casts (e.g. `trunc %arg to i8` — the cast is in-loop but its
+         * operand is not); memcpy: stored value is the load */
+        if (isMemcpy)
+        {
+            if (store->ops[0] != (IrValue*)load) return false;
+        }
+        else
+        {
+            /* fill = store->ops[0] seen through in-loop int casts to
+             * an invariant root (casts preserve the low byte, which is
+             * all memset consumes) */
+            IrValue* root = store->ops[0];
+            while (root != null && root->kind == IrValueKind::Inst &&
+                   !self.isInvariant(lp, root))
+            {
+                IrInst* rd = (IrInst*)root;
+                if ((rd->opcode == IrOpcode::Trunc ||
+                     rd->opcode == IrOpcode::Zext ||
+                     rd->opcode == IrOpcode::Sext) &&
+                    rd->nops >= 1 && self.isInvariant(lp, rd->ops[0]))
+                {
+                    root = rd->ops[0];
+                }
+                else return false;
+            }
+            if (!self.isInvariant(lp, root)) return false;
+            if (root->type == null || root->type->kind != IrTypeKind::Int)
+                return false;
+        }
+        if (!self.isInvariant(lp, storeGep->ops[0])) return false;
+        if (isMemcpy && !self.isInvariant(lp, srcGep->ops[0])) return false;
+
+        /* ---- emit the call in the preheader ---- */
+        str INTR_NAME = isMemcpy ? "__muvm_intrinsic_memcpy"
+                                 : "__muvm_intrinsic_memset";
+        IrFunc* intr = self.mod != null ? self.mod->getFunc(INTR_NAME) : null;
+        if (intr == null && self.mod != null)
+        {
+            /* declare it (irEnsureIntrinsics only fills bodies for
+             * existing decls — it does not create the func) */
+            IrType* ty8 = self.ctx->tyInt(8);
+            IrType* pty8 = self.ctx->tyPtr(ty8);
+            IrType* ty32 = self.ctx->tyInt(32);
+            IrType* ty64 = self.ctx->tyInt(64);
+            IrType* vty = self.ctx->tyVoid();
+            IrType*[3] ptsM = { pty8, pty8, ty64 };
+            IrType*[3] ptsS = { pty8, ty32, ty64 };
+            IrType** pts = isMemcpy ? (IrType**)ptsM : (IrType**)ptsS;
+            intr = self.ctx->createFunc(INTR_NAME, vty, pts, 3);
+            if (intr != null)
+            {
+                self.mod->addFunc(intr);
+                for (u32 ai = 0; ai < 3; ai++)
+                {
+                    IrValue* av = alloc<IrValue>((usize)1);
+                    *av = IrValue { IrValueKind::Arg, pts[ai],
+                                    self.ctx->nextValueId(), 0, "", null, 0, 0 };
+                    intr->addArg(av);
+                }
+            }
+            irEnsureIntrinsics(self.ctx, self.mod);
+        }
+        if (intr == null) return false;
+
+        IrType* ty64 = self.ctx->tyInt(64);
+        IrType* ty32 = self.ctx->tyInt(32);
+        IrBuilder b = IrBuilder::new(self.ctx);
+        IrInst* preTerm = pre->terminator();
+        b.pos(pre, preTerm);
+
+        /* nbytes = bound * elemBytes (bound widened to i64) */
+        IrValue* n64 = bound;
+        if (bound->type != null && bound->type->width < 64)
+            n64 = (IrValue*)b.zext(bound, ty64);
+        else if (bound->type != null && bound->type->width > 64)
+            return false;
+        IrValue* nbytes = n64;
+        if (elemBytes != 1)
+        {
+            IrValue* eb = self.ctx->constInt(ty64, (u64)elemBytes);
+            nbytes = (IrValue*)b.mul(n64, eb);
+        }
+
+        IrValue*[3] args;
+        u32 nargs = 0;
+        args[nargs++] = storeGep->ops[0]; /* dst base (iv starts at 0) */
+        if (isMemcpy)
+        {
+            args[nargs++] = srcGep->ops[0];
+        }
+        else
+        {
+            /* fill value -> i32, resolved through in-loop casts to the
+             * invariant root computed above (low bits preserved; the
+             * intrinsic truncates to the byte anyway) */
+            IrValue* fv = store->ops[0];
+            while (fv != null && fv->kind == IrValueKind::Inst &&
+                   !self.isInvariant(lp, fv))
+            {
+                IrInst* fd = (IrInst*)fv;
+                if (fd->opcode != IrOpcode::Trunc &&
+                    fd->opcode != IrOpcode::Zext &&
+                    fd->opcode != IrOpcode::Sext) break;
+                fv = fd->ops[0];
+            }
+            u32 fw = fv->type != null ? fv->type->width : 0;
+            if (fw < 32) fv = (IrValue*)b.zext(fv, ty32);
+            else if (fw > 32) fv = (IrValue*)b.trunc(fv, ty32);
+            args[nargs++] = fv;
+        }
+        args[nargs++] = nbytes;
+
+        b.call(&intr->base, args, nargs);
+
+        /* retarget preheader: br header -> br exit */
+        preTerm->ops[0] = (IrValue*)exitBlock;
+        pre->removeSucc(lp->header);
+        pre->addSucc(exitBlock);
+        exitBlock->addPred(pre);
+        lp->header->removePred(pre);
+
+        /* drop the now-stale [init, preheader] pairs from header phis */
+        for (u32 hi = 0; hi < lp->header->ninsts; hi++)
+        {
+            IrInst* phi = lp->header->insts[hi];
+            if (phi->opcode != IrOpcode::Phi) break;
+            u32 w = 0;
+            for (u32 r = 0; r + 1 < phi->nops; r += 2)
+            {
+                if (phi->ops[r + 1] == (IrValue*)pre)
+                {
+                    if (phi->ops[r] != null) phi->ops[r]->removeUser(phi);
+                    continue;
+                }
+                phi->ops[w] = phi->ops[r];
+                phi->ops[w + 1] = phi->ops[r + 1];
+                w += 2;
+            }
+            phi->nops = w;
+        }
+
+        if (gVerbose) eprintln("memidiom: {} -> intrinsic call", func->base.name);
+        self.changed++;
+        return true;
+    }
+
+    bool run(IrFunc* func)
+    {
+        u32 rounds = 0;
+        while (rounds < 8)
+        {
+            rounds++;
+            bool did = false;
+            IrLoop** loops = irLoopDetectNatural(func);
+            for (u32 li = 0; loops[li] != null; li++)
+            {
+                if (self.tryLoop(func, loops[li], false)) { did = true; break; }
+                if (self.tryLoop(func, loops[li], true)) { did = true; break; }
+            }
+            irLoopDestroy(loops);
+            if (!did) break;
+        }
+        return self.changed > 0;
+    }
+}
+
+pub bool muvmPassMemIdiom(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (ctx == null || func == null) return false;
+    IrModule* m = func->parent;
+    MemIdiomPass pass = MemIdiomPass::new(ctx, m);
+    return pass.run(func);
+}
