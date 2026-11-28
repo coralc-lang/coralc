@@ -1,0 +1,401 @@
+#[[no_drop_all]]
+// if-to-switch — merge a chain of `icmp eq/ne %x, CONST` +
+// `cond_br` tests into a single `switch`.
+//
+// GCC tree-ssa-switch-conversion / convert_switch intent. Pattern:
+//
+//   H:    %c1 = icmp eq ty %x, C1        (icmp may live in H or earlier)
+//         cond_br %c1, L1, B1
+//   B1:   %c2 = icmp eq ty %x, C2        (single pred = previous block)
+//         cond_br %c2, L2, B2
+//   ...
+//   Bk-1: %ck = icmp eq ty %x, Ck
+//         cond_br %ck, Lk, D            (D = default)
+//
+// becomes `switch ty %x, default D [ ty C1, L1, ... ty Ck, Lk ]` in H.
+// The intermediate test blocks become unreachable; simplifycfg/DCE
+// removes them.
+//
+// `ne` tests work too: `icmp ne %x, C` with true-edge continuing the
+// chain and false-edge taking the case (the layout compilers emit for
+// `if (x != 1) goto next; case1:` fallthroughs inverted).
+//
+// Safety gates:
+//   - every test compares the SAME value %x against a ConstInt
+//   - case constants are pairwise distinct (first wins otherwise —
+//     we simply refuse duplicates)
+//   - intermediate chain blocks have exactly [icmp, cond_br] and a
+//     single predecessor
+//   - every case/default target is distinct, not in the chain, not H
+//   - phi fixups: preds of each target that were chain blocks are
+//     rewritten to H (single new pred edge per target)
+//   - the switch value %x must dominate H — checked by requiring its
+//     def (when an inst) to not live inside the chain
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode, IrICmpPred };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeDominates };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+struct SwCase
+{
+    u64 konst;
+    IrBlock* target;
+}
+
+pub struct IfSwitchPass
+{
+    IrContext* ctx;
+    IrFunc* func;
+    u64 converted;
+
+    IfSwitchPass new(IrContext* ctx, IrFunc* f)
+    {
+        return IfSwitchPass { .ctx = ctx, .func = f, .converted = 0 };
+    }
+
+    // If bb ends in `cond_br` on an `icmp eq/ne` between a value and a
+    // ConstInt, return via outs: the compared value, the constant,
+    // whether the CASE is on the true edge, and the icmp inst.
+    bool matchTest(IrBlock* bb, IrValue** valOut, u64* konstOut,
+                   bool* caseOnTrue, IrInst** cmpOut)
+    {
+        *valOut = null; *konstOut = 0; *caseOnTrue = false; *cmpOut = null;
+        if (bb == null || bb->ninsts < 2) return false;
+        IrInst* term = bb->insts[bb->ninsts - 1];
+        if (term == null || term->opcode != IrOpcode::CondBr) return false;
+        if (term->nops < 3) return false;
+        IrValue* cond = term->ops[0];
+        if (cond == null || cond->kind != IrValueKind::Inst) return false;
+        IrInst* ci = (IrInst*)cond;
+        if (ci->opcode != IrOpcode::ICmp || ci->nops < 2) return false;
+        if (ci->icmpPred != IrICmpPred::Eq && ci->icmpPred != IrICmpPred::Ne)
+            return false;
+        if (ci->base.nusers != 1) return false;   // only the cond_br uses it
+        IrValue* a = ci->ops[0];
+        IrValue* b = ci->ops[1];
+        if (a == null || b == null) return false;
+        IrValue* val = null;
+        IrValue* k = null;
+        if (a->kind == IrValueKind::ConstInt && b->kind != IrValueKind::ConstInt)
+        { val = b; k = a; }
+        else if (b->kind == IrValueKind::ConstInt && a->kind != IrValueKind::ConstInt)
+        { val = a; k = b; }
+        else return false;                          // both/neither const
+        if (val->kind == IrValueKind::ConstInt) return false;
+        if (k->type == null || val->type == null || k->type != val->type) return false;
+        if (!self.intScalarType(val->type)) return false;
+        *valOut = val;
+        *konstOut = k->valData;
+        // eq: true edge = case;  ne: false edge = case
+        *caseOnTrue = (ci->icmpPred == IrICmpPred::Eq);
+        *cmpOut = ci;
+        return true;
+    }
+
+    bool intScalarType(IrType* t)
+    {
+        // mirror irtypes' int kinds: width>0 scalar ints only
+        return t != null && t->kind == IrTypeKind::Int;
+    }
+
+    // try to convert the test chain starting at H. Returns true when a
+    // switch was emitted.
+    bool tryConvert(IrBlock* H, IrDomTree* dt)
+    {
+        IrValue* x = null;
+        u64 k0 = 0;
+        bool ct0 = false;
+        IrInst* c0 = null;
+        if (!self.matchTest(H, &x, &k0, &ct0, &c0)) return false;
+
+        // walk the chain: each step consumes one (const,target) and the
+        // "continue" block. Cap cases to keep ops array sane.
+        SwCase* cases = alloc<SwCase>((usize)64);
+        IrBlock** chain = alloc<IrBlock*>((usize)64);
+        u32 ncases = 0;
+        u32 nchain = 0;
+        IrBlock* cur = H;
+        IrValue* curVal = x;
+        u64 curK = k0;
+        bool curCT = ct0;
+        IrBlock* dflt = null;
+        bool ok = true;
+
+        while (true)
+        {
+            if (ncases >= 64) { ok = false; break; }
+            // locate case target and continue block from cur's term
+            IrInst* term = cur->insts[cur->ninsts - 1];
+            IrBlock* tB = (IrBlock*)term->ops[curCT ? 1 : 2];
+            IrBlock* fB = (IrBlock*)term->ops[curCT ? 2 : 1];
+            if (tB == null || fB == null || tB == fB) { ok = false; break; }
+            // duplicate const check (same value twice is ambiguous)
+            bool dupConst = false;
+            for (u32 i = 0; i < ncases; i++)
+                if (cases[i].konst == curK) { dupConst = true; break; }
+            if (dupConst) { ok = false; break; }
+            cases[ncases].konst = curK;
+            cases[ncases].target = tB;
+            ncases++;
+            if (nchain < 64) chain[nchain++] = cur;
+
+            // continue block: if it's a single-pred block that matches
+            // the test pattern on the same value, the chain extends;
+            // anything else is the default target.
+            if (fB == H || fB == cur) { ok = false; break; }
+            bool extends = false;
+            IrValue* nv = null; u64 nk = 0; bool nct = false; IrInst* ncmp = null;
+            if (fB->npreds == 1 && fB->preds != null && fB->preds[0] == cur &&
+                fB->ninsts == 2 &&
+                self.matchTest(fB, &nv, &nk, &nct, &ncmp) &&
+                nv == curVal && fB->insts[0] == ncmp)
+            {
+                extends = true;
+            }
+            if (!extends)
+            {
+                dflt = fB;
+                break;
+            }
+            cur = fB;
+            curK = nk; curCT = nct;
+            // loop bound: a chain can't exceed collected cases
+            if (ncases >= 64) { ok = false; break; }
+        }
+
+        if (!ok || ncases < 2 || dflt == null) { dealloc<SwCase>(cases); dealloc<IrBlock*>(chain); return false; }
+
+        // distinctness: all targets unique and outside chain/H
+        for (u32 i = 0; i < ncases; i++)
+        {
+            IrBlock* t = cases[i].target;
+            if (t == H || t == dflt) { ok = false; break; }
+            for (u32 j = 0; j < nchain; j++)
+                if (t == chain[j]) { ok = false; break; }
+            if (!ok) break;
+            for (u32 j = i + 1; j < ncases; j++)
+                if (cases[j].target == t) { ok = false; break; }
+            if (!ok) break;
+        }
+        if (dflt == H) ok = false;
+        for (u32 j = 0; j < nchain && ok; j++)
+            if (dflt == chain[j]) ok = false;
+        if (!ok) { dealloc<SwCase>(cases); dealloc<IrBlock*>(chain); return false; }
+
+        // %x must dominate H: an inst def inside the chain can't
+        if (x->kind == IrValueKind::Inst)
+        {
+            IrInst* xd = (IrInst*)x;
+            IrBlock* xb = xd->parent;
+            if (xb != null)
+            {
+                for (u32 j = 0; j < nchain; j++)
+                    if (xb == chain[j]) { ok = false; break; }
+                if (xb == H) { /* def earlier in H is fine */ }
+                else if (xb != null && !irDomtreeDominates(dt, xb, H)) ok = false;
+            }
+        }
+        if (!ok) { dealloc<SwCase>(cases); dealloc<IrBlock*>(chain); return false; }
+
+        // ---- emit the switch -------------------------------------------
+        // ops: [val, dfltBlk, (const, blk)*]
+        u32 nops = 2 + ncases * 2;
+        IrValue** ops = alloc<IrValue*>((usize)nops);
+        ops[0] = x;
+        ops[1] = &dflt->base;
+        for (u32 i = 0; i < ncases; i++)
+        {
+            IrValue* kv = self.ctx->constInt(x->type, cases[i].konst);
+            if (kv == null) { dealloc<IrValue*>(ops); dealloc<SwCase>(cases); dealloc<IrBlock*>(chain); return false; }
+            ops[2 + 2 * i] = kv;
+            ops[3 + 2 * i] = &cases[i].target->base;
+        }
+        IrInst* sw = self.ctx->createInst(IrOpcode::Switch, self.ctx->tyVoid(), ops, nops, 0, 0);
+        dealloc<IrValue*>(ops);
+        for (u32 i = 0; i < nops; i++)
+            if (sw->ops[i] != null) sw->ops[i]->addUser(sw);
+
+        IrInst* hterm = H->insts[H->ninsts - 1];
+
+        // remember H's two old successors (their IrBlock* are still
+        // reachable through hterm->ops after detach)
+        IrBlock* oldS0 = (IrBlock*)hterm->ops[1];
+        IrBlock* oldS1 = (IrBlock*)hterm->ops[2];
+
+        // phi safety: every value a target phi receives over a chain
+        // edge must dominate H's terminator — i.e. be defined outside
+        // the chain. Checked before we mutate anything.
+        {
+            IrBlock*[66] tgts;
+            u32 nt = 0;
+            tgts[nt++] = dflt;
+            for (u32 i = 0; i < ncases; i++) tgts[nt++] = cases[i].target;
+            for (u32 ti = 0; ti < nt; ti++)
+            {
+                IrBlock* T = tgts[ti];
+                if (T == null) continue;
+                for (u32 ii = 0; ii < T->ninsts; ii++)
+                {
+                    IrInst* phi = T->insts[ii];
+                    if (phi == null || phi->opcode != IrOpcode::Phi) break;
+                    for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+                    {
+                        IrValue* bv = phi->ops[pi + 1];   // block operand
+                        if (bv == null || bv->kind != IrValueKind::Block) continue;
+                        IrBlock* pb = (IrBlock*)bv;
+                        bool isChain = false;
+                        for (u32 j = 1; j < nchain; j++)
+                            if (pb == chain[j]) { isChain = true; break; }
+                        if (!isChain) continue;
+                        IrValue* pv = phi->ops[pi];       // value operand
+                        if (pv != null && pv->kind == IrValueKind::Inst)
+                        {
+                            IrBlock* pdb = ((IrInst*)pv)->parent;
+                            if (pdb != null)
+                            {
+                                for (u32 j = 0; j < nchain; j++)
+                                    if (pdb == chain[j]) { ok = false; break; }
+                                if (!ok) break;
+                                if (pdb != H && !irDomtreeDominates(dt, pdb, H))
+                                { ok = false; break; }
+                            }
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok) break;
+            }
+        }
+        if (!ok)
+        {
+            sw->erase();   // never inserted; frees ops + inst
+            dealloc<SwCase>(cases); dealloc<IrBlock*>(chain);
+            return false;
+        }
+
+        // replace H's terminator
+        hterm->detach();
+        H->addInst(sw);
+
+        // rebuild H's succ list from scratch: the two old edges die,
+        // every switch target becomes an edge. removePred on each old
+        // target keeps pred lists in sync (addSucc re-adds below).
+        if (oldS0 != null) oldS0->removePred(H);
+        if (oldS1 != null && oldS1 != oldS0) oldS1->removePred(H);
+        H->nsuccs = 0;
+        {
+            IrBlock* dtb = (IrBlock*)sw->ops[1];
+            if (dtb != null) H->addSucc(dtb);
+            for (u32 i = 0; i < ncases; i++)
+            {
+                IrBlock* t = (IrBlock*)sw->ops[3 + 2 * i];
+                if (t != null) H->addSucc(t);
+            }
+        }
+
+        // kill intermediate chain blocks: their insts and their edges.
+        // Each had exactly [icmp, cond_br] and a single pred (the
+        // previous chain block, or H for B1 — both already detached
+        // from succ lists above / will be zeroed here).
+        for (u32 j = 1; j < nchain; j++)
+        {
+            IrBlock* b = chain[j];
+            if (b == H) continue;
+            for (u32 s = 0; s < b->nsuccs; s++)
+            {
+                IrBlock* t = b->succs[s];
+                if (t != null) t->removePred(b);
+            }
+            b->nsuccs = 0;
+            b->npreds = 0;   // sole pred was previous chain block / H
+            while (b->ninsts > 0)
+            {
+                IrInst* dead = b->insts[b->ninsts - 1];
+                dead->erase();
+            }
+        }
+
+        // phi fixups: rewrite incoming-block operands that named a
+        // chain block to H (the value operand was already proven to
+        // dominate H).
+        {
+            IrBlock*[66] tgts;
+            u32 nt = 0;
+            tgts[nt++] = dflt;
+            for (u32 i = 0; i < ncases; i++) tgts[nt++] = cases[i].target;
+            for (u32 ti = 0; ti < nt; ti++)
+            {
+                IrBlock* T = tgts[ti];
+                if (T == null) continue;
+                for (u32 ii = 0; ii < T->ninsts; ii++)
+                {
+                    IrInst* phi = T->insts[ii];
+                    if (phi == null || phi->opcode != IrOpcode::Phi) break;
+                    for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+                    {
+                        IrValue* bv = phi->ops[pi + 1];
+                        if (bv == null || bv->kind != IrValueKind::Block) continue;
+                        IrBlock* pb = (IrBlock*)bv;
+                        for (u32 j = 1; j < nchain; j++)
+                        {
+                            if (pb == chain[j])
+                            {
+                                phi->ops[pi + 1] = &H->base;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // H's own test icmp is dead now (cond_br was its only user);
+        // erase the old terminator first so c0's user list is empty.
+        hterm->erase();
+        if (c0 != null) c0->erase();
+
+        dealloc<SwCase>(cases);
+        dealloc<IrBlock*>(chain);
+        self.converted++;
+        if (gVerbose) eprintln("ifswitch: chain of {} -> switch", ncases);
+        return true;
+    }
+
+    bool run()
+    {
+        if (self.func == null || self.func->nblocks == 0) return false;
+        IrDomTree* dt = irDomtreeNew(self.func);
+        if (dt == null) return false;
+        // iterate: conversions can expose new chains downstream
+        bool again = true;
+        u32 rounds = 0;
+        while (again && rounds < 4)
+        {
+            again = false;
+            u64 before = self.converted;
+            for (u32 bi = 0; bi < self.func->nblocks; bi++)
+            {
+                IrBlock* bb = self.func->blocks[bi];
+                if (bb == null || bb->ninsts == 0) continue;
+                if (self.tryConvert(bb, dt)) { again = true; break; }
+            }
+            if (self.converted == before) break;
+            rounds++;
+        }
+        irDomtreeFree(dt);
+        if (gVerbose && self.converted > 0)
+            eprintln("ifswitch: {} chain(s) converted", self.converted);
+        return self.converted > 0;
+    }
+}
+
+pub bool muvmPassIfSwitch(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    IfSwitchPass pass = IfSwitchPass::new(ctx, func);
+    return pass.run();
+}

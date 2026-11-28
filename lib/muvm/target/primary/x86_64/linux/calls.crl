@@ -4,7 +4,7 @@ import muvm::irtypes {
     IrType, IrTypeKind, IrContext, IrGlobal, IrStringConst,
     IrArrayConst, IrStructConst, IrStructType
 };
-import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr };
+import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr, INST_FLAG_TAIL, INST_FLAG_MUSTTAIL };
 import muvm::regalloc::graph { graphAssignNodes };
 import std::string { String };
 import std::mman { alloc, dealloc, copy };
@@ -16,7 +16,7 @@ use muvm::target::primary::x86_64::linux::regs;
 use muvm::target::primary::x86_64::linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::linux::prologue;
 
-use muvm::target::primary::x86_64::linux::core { EmitCtx, argRegPhys, asmSymName, emitXmmReg, isVRegOperand, loadToReg, regName, spillOff, storeToVReg, vmapFind };
+use muvm::target::primary::x86_64::linux::core { EmitCtx, argRegPhys, asmSymName, emitXmmReg, framelessAlignSub, isVRegOperand, loadToReg, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
 
 pub i32 callArgSrcPhys(EmitCtx* c, IrValue* av)
 {
@@ -49,6 +49,56 @@ void emitCallTarget(EmitCtx* c, IrValue* fv, str fname)
         ((IrFunc*)fv)->isExtern)
         c->emit("@PLT");
     c->emitLine("");
+}
+
+/* tail-call (sibcall) target: `jmp` instead of `call` — the callee's
+ * own ret returns directly to our caller. */
+void emitJmpTarget(EmitCtx* c, IrValue* fv, str fname)
+{
+    c->emit("\tjmp "); c->emit(fname);
+    if (fv != null && fv->kind == IrValueKind::Func &&
+        ((IrFunc*)fv)->isExtern)
+        c->emit("@PLT");
+    c->emitLine("");
+}
+
+/* unwind the frame exactly like emitEpilogue (minus retq), drop the
+ * return address, and jump to the callee. Args must already be in
+ * their final ABI locations — teardown only touches rsp/rbp and
+ * callee-saved regs, never arg regs or caller-saved temps. */
+pub void emitSibcallTail(EmitCtx* c, IrValue* fv, str fname)
+{
+    if (!useRbpFrame(c))
+    {
+        i64 sub = framelessAlignSub(c);
+        if (sub > 0)
+        {
+            c->emit("\taddq $"); c->emitI64(sub); c->emit(", %rsp\n");
+        }
+        for (u32 i = c->ncallee; i > 0; i--)
+        {
+            c->emit("\tpopq "); c->emit(regName(c->calleeList[i-1])); c->emitLine("");
+        }
+    }
+    else
+    {
+        if (c->savedBytes > 0)
+        {
+            c->emit("\tleaq -"); c->emitI64((i64)c->savedBytes);
+            c->emit("(%rbp), %rsp\n");
+        }
+        else
+            c->emitLine("\tmovq %rbp, %rsp");
+        for (u32 i = c->ncallee; i > 0; i--)
+        {
+            c->emit("\tpopq "); c->emit(regName(c->calleeList[i-1])); c->emitLine("");
+        }
+        c->emitLine("\tpopq %rbp");
+    }
+    /* discard the return address: rsp now points at the caller's
+     * outgoing-arg area, exactly where the callee expects stack args */
+    c->emitLine("\taddq $8, %rsp");
+    emitJmpTarget(c, fv, fname);
 }
 
 pub void emitCallResult(EmitCtx* c, IrInst* inst)
@@ -119,6 +169,14 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         else { dstK[i] = 2; dstI[i] = (u8)nStack; nStack++; }
     }
 
+    /* sibcall: tail/musttail-marked direct call with no stack args.
+     * Stack-arg tail calls fall back to a normal call (still correct,
+     * just not a jmp); indirect targets likewise. Naked functions have
+     * no frame to unwind. */
+    bool sib = c->naked == 0 && nStack == 0 &&
+        fv->kind == IrValueKind::Func &&
+        (inst->flags & (INST_FLAG_TAIL | INST_FLAG_MUSTTAIL)) != 0;
+
     /* fast path: no SSE args -> store stack args first, then move the
      * <=6 integer arg regs directly in a parallel-copy-safe order.
      * Falls back to the temp-stack path if the order has a cycle. */
@@ -184,12 +242,19 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
             {
                 c->emit("\tmovb $0, %al\n");
             }
-            emitCallTarget(c, fv, fname);
-            if (dSub > 0)
+            if (sib)
             {
-                c->emit("\taddq $"); c->emitI64((i64)dSub); c->emit(", %rsp\n");
+                emitSibcallTail(c, fv, fname);
             }
-            emitCallResult(c, inst);
+            else
+            {
+                emitCallTarget(c, fv, fname);
+                if (dSub > 0)
+                {
+                    c->emit("\taddq $"); c->emitI64((i64)dSub); c->emit(", %rsp\n");
+                }
+                emitCallResult(c, inst);
+            }
             dealloc<ArgClass>(cls);
             dealloc<u8>(dstK);
             dealloc<u8>(dstI);
@@ -283,12 +348,23 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         c->emit("\tmovb $"); c->emitU64((u64)nXmm); c->emitLine(", %al");
     }
 
-    emitCallTarget(c, fv, fname);
-    if (subBytes > 0)
+    if (sib)
     {
-        c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
+        if (subBytes > 0)
+        {
+            c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
+        }
+        emitSibcallTail(c, fv, fname);
     }
-    emitCallResult(c, inst);
+    else
+    {
+        emitCallTarget(c, fv, fname);
+        if (subBytes > 0)
+        {
+            c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
+        }
+        emitCallResult(c, inst);
+    }
     dealloc<ArgClass>(cls);
     dealloc<u8>(dstK);
     dealloc<u8>(dstI);
