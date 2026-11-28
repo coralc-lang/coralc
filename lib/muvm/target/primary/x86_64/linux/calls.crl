@@ -16,7 +16,7 @@ use muvm::target::primary::x86_64::linux::regs;
 use muvm::target::primary::x86_64::linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::linux::prologue;
 
-use muvm::target::primary::x86_64::linux::core { EmitCtx, argRegPhys, asmSymName, emitXmmReg, framelessAlignSub, isVRegOperand, loadToReg, loadToXmm, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
+use muvm::target::primary::x86_64::linux::core { EmitCtx, allocaOffOf, argRegPhys, asmSymName, emitXmmReg, framelessAlignSub, isVRegOperand, loadToReg, loadToXmm, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
 
 pub i32 callArgSrcPhys(EmitCtx* c, IrValue* av)
 {
@@ -50,10 +50,13 @@ i32 callTargetPhys(EmitCtx* c, IrValue* fv)
     return c->vregs[(usize)vid].phys;
 }
 
-/* would writing the ABI arg regs / r10 scratch clobber phys `p`? */
-bool callTargetCollides(i32 p, u8* dstK, u8* dstI, u32 nargs)
+/* would writing the ABI arg regs / r10 scratch clobber phys `p`?
+ * `sret` adds rdi: the hidden aggregate-return pointer is written
+ * there just before the call. */
+bool callTargetCollides(i32 p, u8* dstK, u8* dstI, u32 nargs, bool sret)
 {
     if (p == (i32)regs::R10) return true;
+    if (sret && p == (i32)argRegPhys(0)) return true;
     for (u32 i = 0; i < nargs; i++)
         if (dstK[i] == 0 && (i32)argRegPhys(dstI[i]) == p) return true;
     return false;
@@ -151,11 +154,69 @@ pub void emitSibcallTail(EmitCtx* c, IrValue* fv, str fname)
     emitJmpTarget(c, fv, fname);
 }
 
+/* hidden sret destination -> rdi for a call about to execute. A
+ * tail call forwards our own incoming sret pointer (the result
+ * belongs to our caller's slot); a normal call uses the result
+ * slot pre-scanned for this inst. */
+void emitSretPtr(EmitCtx* c, IrInst* inst, bool sib)
+{
+    if (sib && c->sretPtrOff >= 0)
+    {
+        c->emit("\tmovq -"); c->emitI64((i64)c->sretPtrOff);
+        c->emit("(%rbp), %rdi\n");
+        return;
+    }
+    i32 off = allocaOffOf(c, &inst->base);
+    c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), %rdi\n");
+}
+
 pub void emitCallResult(EmitCtx* c, IrInst* inst)
 {
     if (inst->base.type == null || inst->base.type->kind == IrTypeKind::Void)
         return;
-    if (typeIsSse(inst->base.type))
+    IrType* rt = inst->base.type;
+    if (rt->kind == IrTypeKind::Struct ||
+        rt->kind == IrTypeKind::Array ||
+        rt->kind == IrTypeKind::Union)
+    {
+        /* aggregate result: the value is the address of the frame
+         * slot pre-scanned for this call. sret callees already
+         * wrote the object there; <=16B pair returns arrive in
+         * rax:rdx and are staged now. */
+        i32 off = allocaOffOf(c, &inst->base);
+        if (off < 0)
+        {
+            c->emit("\t# isel: aggregate call result slot missing\n");
+            return;
+        }
+        u32 rsz = typeSizeBytes(rt);
+        if (rsz == 0) rsz = 8;
+        if (rsz <= 16)
+        {
+            c->emit("\tmovq %rax, -"); c->emitI64((i64)off); c->emit("(%rbp)\n");
+            if (rsz > 8)
+            {
+                /* object byte +8 sits at rbp-(off-8): the slot base
+                 * is rbp-off and grows toward rbp */
+                c->emit("\tmovq %rdx, -"); c->emitI64((i64)off - 8);
+                c->emit("(%rbp)\n");
+            }
+        }
+        u32 dvid = c->vregFor(&inst->base);
+        i32 dp = (i32)c->vregs[(usize)dvid].phys;
+        if (dp >= 0)
+        {
+            c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), ");
+            c->emit(regName((u8)dp)); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), %r10\n");
+            storeToVReg(c, dvid, regs::R10, 64);
+        }
+        return;
+    }
+    if (typeIsSse(rt))
     {
         u32 dvid = c->vregFor(&inst->base);
         i32 dp = (i32)c->vregs[(usize)dvid].phys;
@@ -196,11 +257,23 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         return;
     }
 
+    /* aggregate result: >16B goes through a hidden pointer in rdi
+     * (sret), shifting every integer arg one register down; <=16B
+     * comes back in rax:rdx and is staged by emitCallResult. */
+    IrType* rt = inst->base.type;
+    bool aggRet = rt != null &&
+        (rt->kind == IrTypeKind::Struct ||
+         rt->kind == IrTypeKind::Array ||
+         rt->kind == IrTypeKind::Union);
+    u32 retSz = aggRet ? typeSizeBytes(rt) : 0;
+    bool callSret = aggRet && retSz > 16;
+
     /* classify each arg; int->rdi..r9, sse->xmm0-7, overflow->stack */
     ArgClass* cls = alloc<ArgClass>(32);
     u8* dstK = alloc<u8>(32);    /* 0=int reg idx, 1=xmm reg idx, 2=stack slot idx */
     u8* dstI = alloc<u8>(32);
     u32 nInt = 0;
+    u32 nextI = callSret ? 1 : 0;
     u32 nXmm = 0;
     u32 nStack = 0;
     for (u32 i = 0; i < nargs; i++)
@@ -210,7 +283,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         cls[i] = cl;
         if (cl == ArgClass::INTEGER)
         {
-            if (nInt < 6) { dstK[i] = 0; dstI[i] = (u8)nInt; nInt++; }
+            if (nextI < 6) { dstK[i] = 0; dstI[i] = (u8)nextI; nextI++; nInt++; }
             else { dstK[i] = 2; dstI[i] = (u8)nStack; nStack++; }
         }
         else if (cl == ArgClass::SSE)
@@ -224,8 +297,21 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
     /* sibcall: tail/musttail-marked direct call with no stack args.
      * Stack-arg tail calls fall back to a normal call (still correct,
      * just not a jmp); indirect targets likewise. Naked functions have
-     * no frame to unwind. */
-    bool sib = c->naked == 0 && nStack == 0 &&
+     * no frame to unwind. The marker is only honored when the call is
+     * genuinely in tail position — inlining can leave a stale flag on
+     * a call whose result is consumed by later insts, or whose return
+     * convention differs from ours (e.g. sret result inside a scalar
+     * function). Both cases must stay normal calls. */
+    IrType* frt = c->func->retType;
+    bool retMatch = rt != null && frt != null &&
+        rt->kind == frt->kind && rt->width == frt->width;
+    bool tailPos = true;
+    for (u32 ui = 0; ui < inst->base.nusers; ui++)
+    {
+        IrInst* u = inst->base.users[ui];
+        if (u == null || u->opcode != IrOpcode::Ret) { tailPos = false; break; }
+    }
+    bool sib = c->naked == 0 && nStack == 0 && retMatch && tailPos &&
         fv->kind == IrValueKind::Func &&
         (inst->flags & (INST_FLAG_TAIL | INST_FLAG_MUSTTAIL)) != 0;
 
@@ -285,7 +371,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
              * after. Spilled homes (rbp slots) need nothing. */
             i32 fvPhys = callTargetPhys(c, fv);
             bool fvSlot = indirect && fvPhys >= 0 &&
-                callTargetCollides(fvPhys, dstK, dstI, nargs);
+                callTargetCollides(fvPhys, dstK, dstI, nargs, callSret);
             u32 fvOff = nStack * 8;
             u32 dSub = (nStack + (fvSlot ? 1 : 0)) * 8;
             if (dSub > 0 && (dSub % 16) == 8) dSub += 8;
@@ -305,6 +391,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
             }
             if (sib)
             {
+                if (callSret) emitSretPtr(c, inst, true);
                 emitSibcallTail(c, fv, fname);
             }
             else
@@ -312,6 +399,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
                 /* indirect target staged last: arg moves may have used
                  * r10 as scratch, so the callee address goes in only now */
                 if (indirect) emitIndirectTarget(c, fv, fvSlot, fvOff);
+                if (callSret) emitSretPtr(c, inst, false);
                 emitCallTarget(c, fv, fname);
                 if (dSub > 0)
                 {
@@ -333,7 +421,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
      * its stash (written before phase 1, which uses r10 as scratch). */
     i32 fvPhys = callTargetPhys(c, fv);
     bool fvSlot = indirect && fvPhys >= 0 &&
-        callTargetCollides(fvPhys, dstK, dstI, nargs);
+        callTargetCollides(fvPhys, dstK, dstI, nargs, callSret);
     u32 nTemp = nInt + nXmm;
     u32 fvOff = (nStack + nTemp) * 8;
     u32 totalSlots = nStack + nTemp + (fvSlot ? 1 : 0);
@@ -439,6 +527,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         {
             c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
         }
+        if (callSret) emitSretPtr(c, inst, true);
         emitSibcallTail(c, fv, fname);
     }
     else
@@ -446,6 +535,7 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         /* indirect target staged last: arg moves may have used r10 as
          * scratch, so the callee address goes in only now */
         if (indirect) emitIndirectTarget(c, fv, fvSlot, fvOff);
+        if (callSret) emitSretPtr(c, inst, false);
         emitCallTarget(c, fv, fname);
         {
             c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
