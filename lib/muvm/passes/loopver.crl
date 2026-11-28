@@ -23,17 +23,19 @@
 //   - constant trip count from the canonical IV shape (phi i64 0->+1,
 //     icmp vs ConstInt bound) — same shape simd_vec requires, so a
 //     versioned loop is one the vectorizer could actually take
-//   - alias pair: store addr and load addr are `gep base, iv` with
-//     the SAME iv phi, AA reports MayAlias, bases are ptr values
+//   - alias pair: store addr and load addr are `gep base, idx` where
+//     idx is affine in the SAME iv phi (A*iv+B, any stride/sign —
+//     muvmMatchAffine), AA reports MayAlias, bases are ptr values
 //     defined outside the loop and dominating the preheader
-//   - extent = ceil((tripCount * gepStride + accessSize) /
-//     gepStride) in gep index units, all constants
+//   - range: idx sweeps [min(B, B+A*(trip-1)), max(...)] over the
+//     trip; each side's gep-index range is widened by ceil(size/stride)
+//     so the emitted [lo,hi) covers every accessed byte
 //
 // The fast header is named `lvf.<funcid>.<n>` and carries
-// !lv.aK/!lv.bK/!lv.eaK/!lv.ebK inst metadata — the channel
+// !lv.aK/!lv.bK/!lv.n inst metadata — the channel
 // simd_vec reads via versionedNoAlias.
 
-import muvm::passes::common { gVerbose };
+import muvm::passes::common { gVerbose, muvmMatchAffine };
 import muvm::irOps { IrOpcode, IrICmpPred };
 import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual, FunctionAnalysisCache };
 import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeDominates };
@@ -48,9 +50,9 @@ const u32 LV_MAX_PAIRS = 4;
 struct LvAliasPair
 {
     IrValue* baseA;   // load-side base ptr
-    u64 extentA;
     IrValue* baseB;   // store-side base ptr
-    u64 extentB;
+    i64 loA; i64 hiA;  // load  gep-index range [lo, hi)
+    i64 loB; i64 hiB;     // store gep-index range [lo, hi)
 }
 
 
@@ -260,18 +262,39 @@ pub struct LoopVerPass
         return irDomtreeDominates(self.dt, db, pre);
     }
 
-    // gep `gep base, iv` where iv is the loop phi — returns the gep or
-    // null. stride/extent filled by caller.
-    IrInst* ivGep(IrValue* addr, IrValue* iv, IrLoop* lp)
+    // gep `gep base, idx` where idx is affine in iv — returns the gep
+    // and fills A,B (idx = A*iv+B) plus the gep index->byte stride.
+    IrInst* ivGep(IrValue* addr, IrValue* iv, i64* A, i64* B, u32* unit)
     {
         if (addr == null || addr->kind != IrValueKind::Inst) return null;
         IrInst* g = (IrInst*)addr;
         if (g->opcode != IrOpcode::Gep || g->nops != 2) return null;
-        if (g->ops[1] != iv) return null;
+        u32 stride = self.gepStride(g);
+        if (stride == 0) return null;
+        if (!muvmMatchAffine(g->ops[1], iv, A, B)) return null;
+        // range arithmetic must stay far inside i64:
+        // |B| <= 2^40 and |A|*(trip-1) <= 2^20 * 2^32 = 2^52
+        if (*B > (i64)1 << 40 || *B < -((i64)1 << 40)) return null;
+        if (*A > (i64)1 << 20 || *A < -((i64)1 << 20)) return null;
+        *unit = stride;
         return g;
     }
 
-    // find up to LV_MAX_PAIRS aliasing (loadBase,storeBase) unit-stride
+    // gep-index range [lo,hi) swept by `gep base, A*iv+B` over
+    // k = 0..trip-1 (iv init 0, step +1), widened by ceil(size/stride)
+    // so [base+lo*stride, base+hi*stride) covers every touched byte.
+    void gepRange(i64 A, i64 B, u32 trip, u32 stride, u32 size,
+                  i64* lo, i64* hi)
+    {
+        i64 end = B + A * (i64)(trip - 1);
+        i64 mn = B < end ? B : end;
+        i64 mx = B > end ? B : end;
+        u64 slack = ((u64)size + (u64)stride - 1) / (u64)stride;
+        *lo = mn;
+        *hi = mx + (i64)slack;
+    }
+
+    // find up to LV_MAX_PAIRS aliasing (loadBase,storeBase) affine
     // pairs in the loop. Fills pairs; returns count.
     u32 findAliasPairs(IrLoop* lp, IrValue* iv, u32 trip, LvAliasPair* pairs)
     {
@@ -283,24 +306,21 @@ pub struct LoopVerPass
             {
                 IrInst* st = bb->insts[ii];
                 if (st == null || st->opcode != IrOpcode::Store || st->nops < 2) continue;
-                IrInst* sg = self.ivGep(st->ops[1], iv, lp);
+                i64 As = 0; i64 Bs = 0;
+                u32 sStride = 0;
+                IrInst* sg = self.ivGep(st->ops[1], iv, &As, &Bs, &sStride);
                 if (sg == null) continue;
                 IrValue* sBase = sg->ops[0];
                 if (sBase == null || sBase->kind != IrValueKind::Inst &&
                     sBase->kind != IrValueKind::Arg) continue;
-                u32 sStride = self.gepStride(sg);
-                if (sStride == 0) continue;
                 // access width = the stored value's type size
                 u32 sSize = self.typeSize(st->ops[0] != null ? st->ops[0]->type : null);
                 if (sSize == 0) sSize = 1;
-                // extent in GEP INDEX units (ceil): gep scales the index
-                // by the pointee element size, so a raw byte count would
-                // overshoot by that factor for array/vector pointees
-                u64 sExt = ((u64)trip * (u64)sStride + (u64)sSize +
-                            (u64)sStride - 1) / (u64)sStride;
+                i64 sLo = 0; i64 sHi = 0;
+                self.gepRange(As, Bs, trip, sStride, sSize, &sLo, &sHi);
 
-                // find a load in the loop whose addr gep shares the iv
-                // and may alias the store address
+                // find a load in the loop whose addr gep is affine in
+                // the same iv and may alias the store address
                 for (u32 bj = 0; bj < lp->nblocks && np < LV_MAX_PAIRS; bj++)
                 {
                     IrBlock* lb = lp->blocks[bj];
@@ -308,7 +328,9 @@ pub struct LoopVerPass
                     {
                         IrInst* ld = lb->insts[jj];
                         if (ld == null || ld->opcode != IrOpcode::Load || ld->nops < 1) continue;
-                        IrInst* lg = self.ivGep(ld->ops[0], iv, lp);
+                        i64 Al = 0; i64 Bl = 0;
+                        u32 lStride = 0;
+                        IrInst* lg = self.ivGep(ld->ops[0], iv, &Al, &Bl, &lStride);
                         if (lg == null) continue;
                         IrValue* lBase = lg->ops[0];
                         if (lBase == null) continue;
@@ -318,17 +340,14 @@ pub struct LoopVerPass
                             !irTypeEqual(sBase->type, lBase->type)) continue;
                         if (!self.aa->isNoAlias(ld->ops[0], st->ops[1]))
                         {
-                            // record the BASE-level pair with extents
-                            u32 lStride = self.gepStride(lg);
-                            if (lStride == 0) continue;
                             u32 lSize = self.typeSize(ld->base.type);
                             if (lSize == 0) lSize = 1;
-                            u64 lExt = ((u64)trip * (u64)lStride + (u64)lSize +
-                                        (u64)lStride - 1) / (u64)lStride;
+                            i64 lLo = 0; i64 lHi = 0;
+                            self.gepRange(Al, Bl, trip, lStride, lSize, &lLo, &lHi);
                             pairs[np].baseA = lBase;
-                            pairs[np].extentA = lExt;
+                            pairs[np].loA = lLo; pairs[np].hiA = lHi;
                             pairs[np].baseB = sBase;
-                            pairs[np].extentB = sExt;
+                            pairs[np].loB = sLo; pairs[np].hiB = sHi;
                             np++;
                             break;   // one load per store is enough
                         }
@@ -539,57 +558,73 @@ pub struct LoopVerPass
         pre->insertBefore(inst, pre->insts[pre->ninsts - 1]);
     }
 
-    // emit `endX = gep baseX, extentX` ; `icmp ule ptr endX, baseY` ;
-    // or-combine across pairs; returns the i1 "ok" value or null.
+    // emit `loX/hiX = gep baseX, lo/hi` per side; `icmp ule ptr hiA,
+    // loB` / `icmp ule ptr hiB, loA`; or-combine per pair, and-combine
+    // across pairs; returns the i1 "ok" value or null. Ranges are
+    // [base+lo*stride, base+hi*stride) in gep index units.
     IrValue* emitChecks(IrBlock* pre, LvAliasPair* pairs, u32 np)
     {
         IrInst* term = pre->insts[pre->ninsts - 1];
         IrValue* okAll = null;
         for (u32 i = 0; i < np; i++)
         {
-            // endA = gep baseA, extentA ; endB = gep baseB, extentB
-            // (gep result type = base ptr type, matching body geps)
-            IrValue* eA = null;
-            IrValue* eB = null;
+            IrValue* loAv = null; IrValue* hiAv = null;
+            IrValue* loBv = null; IrValue* hiBv = null;
             {
-                IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), pairs[i].extentA);
+                IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].loA);
+                IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].hiA);
                 IrValue** ga = alloc<IrValue*>((usize)2);
                 ga[0] = pairs[i].baseA; ga[1] = ka;
                 IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseA->type, ga, 2, 0, 0);
                 dealloc<IrValue*>(ga);
                 pairs[i].baseA->addUser(ge); ka->addUser(ge);
                 self.insBeforeTerm(pre, ge);
-                eA = &ge->base;
+                loAv = &ge->base;
+                IrValue** gb = alloc<IrValue*>((usize)2);
+                gb[0] = pairs[i].baseA; gb[1] = kb;
+                IrInst* ge2 = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseA->type, gb, 2, 0, 0);
+                dealloc<IrValue*>(gb);
+                pairs[i].baseA->addUser(ge2); kb->addUser(ge2);
+                self.insBeforeTerm(pre, ge2);
+                hiAv = &ge2->base;
             }
             {
-                IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), pairs[i].extentB);
+                IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].loB);
+                IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].hiB);
+                IrValue** ga = alloc<IrValue*>((usize)2);
+                ga[0] = pairs[i].baseB; ga[1] = ka;
+                IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseB->type, ga, 2, 0, 0);
+                dealloc<IrValue*>(ga);
+                pairs[i].baseB->addUser(ge); ka->addUser(ge);
+                self.insBeforeTerm(pre, ge);
+                loBv = &ge->base;
                 IrValue** gb = alloc<IrValue*>((usize)2);
                 gb[0] = pairs[i].baseB; gb[1] = kb;
-                IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseB->type, gb, 2, 0, 0);
+                IrInst* ge2 = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseB->type, gb, 2, 0, 0);
                 dealloc<IrValue*>(gb);
-                pairs[i].baseB->addUser(ge); kb->addUser(ge);
-                self.insBeforeTerm(pre, ge);
-                eB = &ge->base;
+                pairs[i].baseB->addUser(ge2); kb->addUser(ge2);
+                self.insBeforeTerm(pre, ge2);
+                hiBv = &ge2->base;
             }
-            // c1 = icmp ule ptr eA, baseB  (A-range ends before B starts)
-            // c2 = icmp ule ptr eB, baseA
+            // c1 = icmp ule ptr hiA, loB  (A-range ends before B starts)
+            // c2 = icmp ule ptr hiB, loA
             IrValue* c1 = null;
             IrValue* c2 = null;
             {
                 IrValue** co = alloc<IrValue*>((usize)2);
-                co[0] = eA; co[1] = pairs[i].baseB;
+                co[0] = hiAv; co[1] = loBv;
                 IrInst* ci = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), co, 2, (u64)IrICmpPred::Ule, 0);
                 dealloc<IrValue*>(co);
-                eA->addUser(ci); pairs[i].baseB->addUser(ci);
+                hiAv->addUser(ci); loBv->addUser(ci);
                 self.insBeforeTerm(pre, ci);
                 c1 = &ci->base;
             }
             {
                 IrValue** co = alloc<IrValue*>((usize)2);
-                co[0] = eB; co[1] = pairs[i].baseA;
+                co[0] = hiBv; co[1] = loAv;
                 IrInst* ci = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), co, 2, (u64)IrICmpPred::Ule, 0);
                 dealloc<IrValue*>(co);
-                eB->addUser(ci); pairs[i].baseA->addUser(ci);
+                hiBv->addUser(ci); loAv->addUser(ci);
                 self.insBeforeTerm(pre, ci);
                 c2 = &ci->base;
             }
@@ -640,16 +675,23 @@ pub struct LoopVerPass
             kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.'; kb[n++] = 'b';
             kb[n++] = (u8)('0' + i);
             addIRValue(md, str::fromParts((u8*)kb, (usize)n), pairs[i].baseB);
-            // ea
+            // la/ha/lb/hb: gep-index range bounds (i64 bit patterns)
             n = 0;
             kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
-            kb[n++] = 'e'; kb[n++] = 'a'; kb[n++] = (u8)('0' + i);
-            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].extentA);
-            // eb
+            kb[n++] = 'l'; kb[n++] = 'a'; kb[n++] = (u8)('0' + i);
+            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].loA);
             n = 0;
             kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
-            kb[n++] = 'e'; kb[n++] = 'b'; kb[n++] = (u8)('0' + i);
-            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].extentB);
+            kb[n++] = 'h'; kb[n++] = 'a'; kb[n++] = (u8)('0' + i);
+            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].hiA);
+            n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
+            kb[n++] = 'l'; kb[n++] = 'b'; kb[n++] = (u8)('0' + i);
+            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].loB);
+            n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
+            kb[n++] = 'h'; kb[n++] = 'b'; kb[n++] = (u8)('0' + i);
+            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].hiB);
         }
         addInt(md, "lv.n", (usize)np);
     }
