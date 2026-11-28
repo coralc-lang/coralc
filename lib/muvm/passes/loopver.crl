@@ -51,8 +51,11 @@ struct LvAliasPair
 {
     IrValue* baseA;   // load-side base ptr
     IrValue* baseB;   // store-side base ptr
-    i64 loA; i64 hiA;  // load  gep-index range [lo, hi)
-    i64 loB; i64 hiB;     // store gep-index range [lo, hi)
+    i64 loA; i64 hiA;  // load  gep-index range [lo, hi)  (const trip)
+    i64 loB; i64 hiB;  // store gep-index range [lo, hi)
+    // symbolic-trip form: idx = coef*iv + bias per side
+    i64 coefA; i64 biasA; u32 strideA; u32 sizeA;
+    i64 coefB; i64 biasB; u32 strideB; u32 sizeB;
 }
 
 
@@ -231,11 +234,13 @@ pub struct LoopVerPass
         return pre;
     }
 
-    // canonical IV: header phi i64 0 -> +1, icmp vs ConstInt bound.
-    // Returns trip count or 0xFFFFFFFF.
-    u32 loopTripCount(IrLoop* lp, IrValue** ivOut)
+    // canonical IV: header phi i64 0 -> +1, icmp vs bound.
+    // Returns trip count, 0xFFFFFFFD for a symbolic (non-const) bound
+    // — *boundOut then holds the bound value — or 0xFFFFFFFF.
+    u32 loopTripCount(IrLoop* lp, IrValue** ivOut, IrValue** boundOut)
     {
         *ivOut = null;
+        *boundOut = null;
         for (u32 ii = 0; ii < lp->header->ninsts; ii++)
         {
             IrInst* phi = lp->header->insts[ii];
@@ -278,8 +283,26 @@ pub struct LoopVerPass
                     bool p1 = cmp->ops[1] == &phi->base;
                     if (!p0 && !p1) continue;
                     IrValue* other = p0 ? cmp->ops[1] : cmp->ops[0];
-                    if (other == null || other->kind != IrValueKind::ConstInt) continue;
-                    if (other->valData == 0 || other->valData > 0xFFFFFFFE) continue;
+                    if (other == null) continue;
+                    if (other->kind == IrValueKind::ConstInt)
+                    {
+                        if (other->valData == 0 || other->valData > 0xFFFFFFFE) continue;
+                        if (cmp->icmpPred != IrICmpPred::Slt && cmp->icmpPred != IrICmpPred::Ult &&
+                            cmp->icmpPred != IrICmpPred::Sgt && cmp->icmpPred != IrICmpPred::Ugt)
+                            continue;
+                        if (cmp->base.nusers != 1) continue;
+                        IrInst* br = cmp->base.users[0];
+                        if (br->opcode != IrOpcode::CondBr || br->nops < 3) continue;
+                        IrBlock* tT = (IrBlock*)br->ops[1];
+                        IrBlock* fT = (IrBlock*)br->ops[2];
+                        bool tIn = self.inLoop(lp, tT);
+                        bool fIn = self.inLoop(lp, fT);
+                        if (tIn == fIn) continue;
+                        *ivOut = &phi->base;
+                        return (u32)other->valData;
+                    }
+                    // symbolic bound: any non-const value; the caller
+                    // validates loop-invariance, type and range safety
                     if (cmp->icmpPred != IrICmpPred::Slt && cmp->icmpPred != IrICmpPred::Ult &&
                         cmp->icmpPred != IrICmpPred::Sgt && cmp->icmpPred != IrICmpPred::Ugt)
                         continue;
@@ -292,7 +315,8 @@ pub struct LoopVerPass
                     bool fIn = self.inLoop(lp, fT);
                     if (tIn == fIn) continue;
                     *ivOut = &phi->base;
-                    return (u32)other->valData;
+                    *boundOut = other;
+                    return 0xFFFFFFFD;
                 }
             }
         }
@@ -333,21 +357,29 @@ pub struct LoopVerPass
     // gep-index range [lo,hi) swept by `gep base, A*iv+B` over
     // k = 0..trip-1 (iv init 0, step +1), widened by ceil(size/stride)
     // so [base+lo*stride, base+hi*stride) covers every touched byte.
-    void gepRange(i64 A, i64 B, u32 trip, u32 stride, u32 size,
+    // Returns false if the byte extent could overflow i64.
+    bool gepRange(i64 A, i64 B, u32 trip, u32 stride, u32 size,
                   i64* lo, i64* hi)
     {
         i64 end = B + A * (i64)(trip - 1);
         i64 mn = B < end ? B : end;
         i64 mx = B > end ? B : end;
         u64 slack = ((u64)size + (u64)stride - 1) / (u64)stride;
+        // |index|*stride must stay inside i64 — gep scales indices by
+        // the element size, so bound the INDEX by 2^60/stride
+        i64 lim = ((i64)1 << 60) / (i64)stride;
+        if (mx + (i64)slack > lim || mn < -lim) return false;
         *lo = mn;
         *hi = mx + (i64)slack;
+        return true;
     }
 
     // find up to LV_MAX_PAIRS aliasing (loadBase,storeBase) affine
-    // pairs in the loop. Fills pairs; returns count.
+    // pairs in the loop. Fills pairs; returns count. trip ==
+    // 0xFFFFFFFD means symbolic bound — lo/hi stay 0 (unused).
     u32 findAliasPairs(IrLoop* lp, IrValue* iv, u32 trip, LvAliasPair* pairs)
     {
+        bool sym = (trip == 0xFFFFFFFD);
         u32 np = 0;
         for (u32 bi = 0; bi < lp->nblocks && np < LV_MAX_PAIRS; bi++)
         {
@@ -367,7 +399,8 @@ pub struct LoopVerPass
                 u32 sSize = self.typeSize(st->ops[0] != null ? st->ops[0]->type : null);
                 if (sSize == 0) sSize = 1;
                 i64 sLo = 0; i64 sHi = 0;
-                self.gepRange(As, Bs, trip, sStride, sSize, &sLo, &sHi);
+                if (!sym &&
+                    !self.gepRange(As, Bs, trip, sStride, sSize, &sLo, &sHi)) continue;
 
                 // find a load in the loop whose addr gep is affine in
                 // the same iv and may alias the store address
@@ -393,11 +426,16 @@ pub struct LoopVerPass
                             u32 lSize = self.typeSize(ld->base.type);
                             if (lSize == 0) lSize = 1;
                             i64 lLo = 0; i64 lHi = 0;
-                            self.gepRange(Al, Bl, trip, lStride, lSize, &lLo, &lHi);
+                            if (!sym &&
+                                !self.gepRange(Al, Bl, trip, lStride, lSize, &lLo, &lHi)) continue;
                             pairs[np].baseA = lBase;
                             pairs[np].loA = lLo; pairs[np].hiA = lHi;
                             pairs[np].baseB = sBase;
                             pairs[np].loB = sLo; pairs[np].hiB = sHi;
+                            pairs[np].coefA = Al; pairs[np].biasA = Bl;
+                            pairs[np].strideA = lStride; pairs[np].sizeA = lSize;
+                            pairs[np].coefB = As; pairs[np].biasB = Bs;
+                            pairs[np].strideB = sStride; pairs[np].sizeB = sSize;
                             np++;
                             break;   // one load per store is enough
                         }
@@ -608,99 +646,137 @@ pub struct LoopVerPass
         pre->insertBefore(inst, pre->insts[pre->ninsts - 1]);
     }
 
-    // emit `loX/hiX = gep baseX, lo/hi` per side; `icmp ule ptr hiA,
-    // loB` / `icmp ule ptr hiB, loA`; or-combine per pair, and-combine
-    // across pairs; returns the i1 "ok" value or null. Ranges are
-    // [base+lo*stride, base+hi*stride) in gep index units.
-    IrValue* emitChecks(IrBlock* pre, LvAliasPair* pairs, u32 np)
+    // emit `dst = op i64 a, b` before site's terminator
+    IrValue* emitBin(IrBlock* site, IrOpcode op, IrValue* a, IrValue* b)
     {
-        IrInst* term = pre->insts[pre->ninsts - 1];
+        IrValue** ops = alloc<IrValue*>((usize)2);
+        ops[0] = a; ops[1] = b;
+        IrInst* i = self.ctx->createInst(op, self.ctx->tyInt(64), ops, 2, 0, 0);
+        dealloc<IrValue*>(ops);
+        a->addUser(i); b->addUser(i);
+        self.insBeforeTerm(site, i);
+        return &i->base;
+    }
+
+    // gep `gep base, idx` before site's terminator
+    IrValue* emitGep(IrBlock* site, IrValue* base, IrValue* idx)
+    {
+        IrValue** ops = alloc<IrValue*>((usize)2);
+        ops[0] = base; ops[1] = idx;
+        IrInst* g = self.ctx->createInst(IrOpcode::Gep, base->type, ops, 2, 0, 0);
+        dealloc<IrValue*>(ops);
+        base->addUser(g); idx->addUser(g);
+        self.insBeforeTerm(site, g);
+        return &g->base;
+    }
+
+    // i1 `icmp pred ty a, b` before site's terminator
+    IrValue* emitCmp(IrBlock* site, IrICmpPred pred, IrType* ty,
+                     IrValue* a, IrValue* b)
+    {
+        IrValue** ops = alloc<IrValue*>((usize)2);
+        ops[0] = a; ops[1] = b;
+        IrInst* c = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1),
+                                         ops, 2, (u64)pred, 0);
+        dealloc<IrValue*>(ops);
+        a->addUser(c); b->addUser(c);
+        self.insBeforeTerm(site, c);
+        return &c->base;
+    }
+
+    IrValue* emitLogic(IrBlock* site, IrOpcode op, IrValue* a, IrValue* b)
+    {
+        IrValue** ops = alloc<IrValue*>((usize)2);
+        ops[0] = a; ops[1] = b;
+        IrInst* i = self.ctx->createInst(op, self.ctx->tyInt(1), ops, 2, 0, 0);
+        dealloc<IrValue*>(ops);
+        a->addUser(i); b->addUser(i);
+        self.insBeforeTerm(site, i);
+        return &i->base;
+    }
+
+    // range endpoint VALUES (gep index operands, i64) for one side.
+    // Const trip: precomputed lo/hi. Symbolic (nm1 = bound-1):
+    // e = coef*nm1 + bias is the last-iteration index; coef>0 sweeps
+    // [bias, e+slack), coef<0 sweeps [e, bias+slack).
+    void rangeEnds(IrBlock* site, LvAliasPair* p, bool sideA,
+                   bool symbolic, IrValue* nm1,
+                   IrValue** loV, IrValue** hiV)
+    {
+        if (!symbolic)
+        {
+            i64 lo = sideA ? p->loA : p->loB;
+            i64 hi = sideA ? p->hiA : p->hiB;
+            *loV = self.ctx->constInt(self.ctx->tyInt(64), (u64)lo);
+            *hiV = self.ctx->constInt(self.ctx->tyInt(64), (u64)hi);
+            return;
+        }
+        i64 coef = sideA ? p->coefA : p->coefB;
+        i64 bias = sideA ? p->biasA : p->biasB;
+        u32 stride = sideA ? p->strideA : p->strideB;
+        u32 size = sideA ? p->sizeA : p->sizeB;
+        IrValue* kc = self.ctx->constInt(self.ctx->tyInt(64), (u64)coef);
+        IrValue* e = self.emitBin(site, IrOpcode::Mul, kc, nm1);
+        if (bias != 0)
+        {
+            IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), (u64)bias);
+            e = self.emitBin(site, IrOpcode::Add, e, kb);
+        }
+        u64 slack = ((u64)size + (u64)stride - 1) / (u64)stride;
+        if (coef > 0)
+        {
+            *loV = self.ctx->constInt(self.ctx->tyInt(64), (u64)bias);
+            IrValue* ks = self.ctx->constInt(self.ctx->tyInt(64), slack);
+            *hiV = self.emitBin(site, IrOpcode::Add, e, ks);
+        }
+        else
+        {
+            *loV = e;
+            *hiV = self.ctx->constInt(self.ctx->tyInt(64),
+                                      (u64)(bias + (i64)slack));
+        }
+    }
+
+    // emit per-side `gep base, lo` / `gep base, hi`, then
+    // `icmp ule ptr hiA, loB` / `icmp ule ptr hiB, loA`; or-combine per
+    // pair, and-combine across pairs. `bound`/`nmax` nonzero selects the
+    // symbolic-trip form (also emits `bound <=u nmax` into the ok
+    // conjunction). Returns the i1 "ok" value or null.
+    IrValue* emitChecks(IrBlock* site, LvAliasPair* pairs, u32 np,
+                        IrValue* bound, i64 nmax)
+    {
+        bool symbolic = (bound != null);
+        IrValue* nm1 = null;
+        IrValue* nmOk = null;
+        if (symbolic)
+        {
+            IrValue* one = self.ctx->constInt(self.ctx->tyInt(64), 1);
+            nm1 = self.emitBin(site, IrOpcode::Sub, bound, one);
+            IrValue* kn = self.ctx->constInt(self.ctx->tyInt(64), (u64)nmax);
+            nmOk = self.emitCmp(site, IrICmpPred::Ule, self.ctx->tyInt(64),
+                                bound, kn);
+        }
         IrValue* okAll = null;
         for (u32 i = 0; i < np; i++)
         {
             IrValue* loAv = null; IrValue* hiAv = null;
             IrValue* loBv = null; IrValue* hiBv = null;
-            {
-                IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].loA);
-                IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].hiA);
-                IrValue** ga = alloc<IrValue*>((usize)2);
-                ga[0] = pairs[i].baseA; ga[1] = ka;
-                IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseA->type, ga, 2, 0, 0);
-                dealloc<IrValue*>(ga);
-                pairs[i].baseA->addUser(ge); ka->addUser(ge);
-                self.insBeforeTerm(pre, ge);
-                loAv = &ge->base;
-                IrValue** gb = alloc<IrValue*>((usize)2);
-                gb[0] = pairs[i].baseA; gb[1] = kb;
-                IrInst* ge2 = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseA->type, gb, 2, 0, 0);
-                dealloc<IrValue*>(gb);
-                pairs[i].baseA->addUser(ge2); kb->addUser(ge2);
-                self.insBeforeTerm(pre, ge2);
-                hiAv = &ge2->base;
-            }
-            {
-                IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].loB);
-                IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), (u64)pairs[i].hiB);
-                IrValue** ga = alloc<IrValue*>((usize)2);
-                ga[0] = pairs[i].baseB; ga[1] = ka;
-                IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseB->type, ga, 2, 0, 0);
-                dealloc<IrValue*>(ga);
-                pairs[i].baseB->addUser(ge); ka->addUser(ge);
-                self.insBeforeTerm(pre, ge);
-                loBv = &ge->base;
-                IrValue** gb = alloc<IrValue*>((usize)2);
-                gb[0] = pairs[i].baseB; gb[1] = kb;
-                IrInst* ge2 = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseB->type, gb, 2, 0, 0);
-                dealloc<IrValue*>(gb);
-                pairs[i].baseB->addUser(ge2); kb->addUser(ge2);
-                self.insBeforeTerm(pre, ge2);
-                hiBv = &ge2->base;
-            }
-            // c1 = icmp ule ptr hiA, loB  (A-range ends before B starts)
-            // c2 = icmp ule ptr hiB, loA
-            IrValue* c1 = null;
-            IrValue* c2 = null;
-            {
-                IrValue** co = alloc<IrValue*>((usize)2);
-                co[0] = hiAv; co[1] = loBv;
-                IrInst* ci = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), co, 2, (u64)IrICmpPred::Ule, 0);
-                dealloc<IrValue*>(co);
-                hiAv->addUser(ci); loBv->addUser(ci);
-                self.insBeforeTerm(pre, ci);
-                c1 = &ci->base;
-            }
-            {
-                IrValue** co = alloc<IrValue*>((usize)2);
-                co[0] = hiBv; co[1] = loAv;
-                IrInst* ci = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), co, 2, (u64)IrICmpPred::Ule, 0);
-                dealloc<IrValue*>(co);
-                hiBv->addUser(ci); loAv->addUser(ci);
-                self.insBeforeTerm(pre, ci);
-                c2 = &ci->base;
-            }
-            // okPair = or i1 c1, c2
-            IrValue* okp = null;
-            {
-                IrValue** oo = alloc<IrValue*>((usize)2);
-                oo[0] = c1; oo[1] = c2;
-                IrInst* oi = self.ctx->createInst(IrOpcode::Or, self.ctx->tyInt(1), oo, 2, 0, 0);
-                dealloc<IrValue*>(oo);
-                c1->addUser(oi); c2->addUser(oi);
-                self.insBeforeTerm(pre, oi);
-                okp = &oi->base;
-            }
-            if (okAll == null) okAll = okp;
-            else
-            {
-                IrValue** ao = alloc<IrValue*>((usize)2);
-                ao[0] = okAll; ao[1] = okp;
-                IrInst* ai = self.ctx->createInst(IrOpcode::And, self.ctx->tyInt(1), ao, 2, 0, 0);
-                dealloc<IrValue*>(ao);
-                okAll->addUser(ai); okp->addUser(ai);
-                self.insBeforeTerm(pre, ai);
-                okAll = &ai->base;
-            }
+            self.rangeEnds(site, &pairs[i], true, symbolic, nm1, &loAv, &hiAv);
+            self.rangeEnds(site, &pairs[i], false, symbolic, nm1, &loBv, &hiBv);
+            IrValue* gAlo = self.emitGep(site, pairs[i].baseA, loAv);
+            IrValue* gAhi = self.emitGep(site, pairs[i].baseA, hiAv);
+            IrValue* gBlo = self.emitGep(site, pairs[i].baseB, loBv);
+            IrValue* gBhi = self.emitGep(site, pairs[i].baseB, hiBv);
+            IrValue* c1 = self.emitCmp(site, IrICmpPred::Ule,
+                                       pairs[i].baseB->type, gAhi, gBlo);
+            IrValue* c2 = self.emitCmp(site, IrICmpPred::Ule,
+                                       pairs[i].baseA->type, gBhi, gAlo);
+            IrValue* okp = self.emitLogic(site, IrOpcode::Or, c1, c2);
+            okAll = (okAll == null) ? okp
+                                  : self.emitLogic(site, IrOpcode::And, okAll, okp);
         }
+        if (nmOk != null)
+            okAll = self.emitLogic(site, IrOpcode::And, okAll, nmOk);
         return okAll;
     }
 
@@ -903,9 +979,26 @@ pub struct LoopVerPass
             if (checkSite == null || self.inLoop(lp, checkSite)) return false;
         }
         IrValue* iv = null;
-        u32 trip = self.loopTripCount(lp, &iv);
-        if (trip == 0xFFFFFFFF || trip < 2) return false;
-        if (iv == null) return false;
+        IrValue* bound = null;
+        u32 trip = self.loopTripCount(lp, &iv, &bound);
+        bool symbolic = (trip == 0xFFFFFFFD);
+        if (symbolic)
+        {
+            // symbolic bound: iv and bound must be i64, bound usable at
+            // the check site
+            if (iv == null || iv->type == null ||
+                iv->type->kind != IrTypeKind::Int || iv->type->width != 64)
+                return false;
+            if (bound == null || bound->type == null ||
+                bound->type->kind != IrTypeKind::Int || bound->type->width != 64)
+                return false;
+            if (!self.baseOk(lp, checkSite, bound)) return false;
+        }
+        else
+        {
+            if (trip == 0xFFFFFFFF || trip < 2) return false;
+            if (iv == null) return false;
+        }
         // bases must be usable at the check site
         LvAliasPair[LV_MAX_PAIRS] pairs;
         u32 np = self.findAliasPairs(lp, iv, trip, pairs);
@@ -914,6 +1007,31 @@ pub struct LoopVerPass
         {
             if (!self.baseOk(lp, checkSite, pairs[i].baseA) ||
                 !self.baseOk(lp, checkSite, pairs[i].baseB)) return false;
+        }
+        // symbolic: bound the trip so index arithmetic can't overflow —
+        // |bias| + |coef|*(n-1) <= 2^60/stride per side
+        i64 nmax = 0;
+        if (symbolic)
+        {
+            nmax = (i64)1 << 60;
+            for (u32 i = 0; i < np; i++)
+            {
+                for (u32 sd = 0; sd < 2; sd++)
+                {
+                    i64 coef = sd == 0 ? pairs[i].coefA : pairs[i].coefB;
+                    i64 bias = sd == 0 ? pairs[i].biasA : pairs[i].biasB;
+                    u32 stride = sd == 0 ? pairs[i].strideA : pairs[i].strideB;
+                    if (stride > ((u32)1 << 20)) return false;
+                    i64 lim = ((i64)1 << 60) / (i64)stride;
+                    i64 ab = bias < 0 ? -bias : bias;
+                    i64 ac = coef < 0 ? -coef : coef;
+                    i64 num = lim - ab;
+                    if (num < 0 || ac <= 0) return false;
+                    i64 sideMax = num / ac + 1;
+                    if (sideMax < nmax) nmax = sideMax;
+                }
+            }
+            if (nmax < 2) return false;
         }
 
         if (nent > 1)
@@ -932,7 +1050,8 @@ pub struct LoopVerPass
         if (fastHdr == null) return false;
 
         // emit checks at the dominating site (preheader or entry NCD)
-        IrValue* ok = self.emitChecks(checkSite, pairs, np);
+        IrValue* ok = self.emitChecks(checkSite, pairs, np,
+                                      symbolic ? bound : null, nmax);
         if (ok == null) return false;
 
         IrValue** cops = alloc<IrValue*>((usize)3);
