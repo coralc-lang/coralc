@@ -1,0 +1,583 @@
+#[[no_drop_all]]
+// PRE — partial redundancy elimination for speculate-safe pure ops.
+//
+// GCC pass_pre / LLVM GVN-PRE parity, scoped to what this IR can prove:
+// when the same pure expression is computed in two or more blocks that
+// do not dominate each other, and every operand is available at the end
+// of their lowest common dominator, the expression is speculated there
+// once and all member computations are folded into it.
+//
+// Safety rules:
+//   - Only ops that cannot trap or observe state are candidates
+//     (the isCseOp set minus div/rem and fdiv/fsqrt — speculation must
+//     not introduce a fault on paths that never computed the expr).
+//   - Loads, calls, stores, atomics, phi and terminators are excluded.
+//   - Some member's block must NOT dominate all member blocks — that
+//     case is fully redundant and belongs to GVN. The common dominator
+//     L then strictly dominates every member block, so the clone
+//     dominates every replaced use (including phi-edge uses).
+//   - Operands must be available at end of L: defined in a block that
+//     strictly dominates L, or in L itself at a non-movable inst. A
+//     movable def could be replaced later in this same run by a clone
+//     inserted after ours — a same-block use-before-def.
+//   - No CFG edges change, so the dominator tree stays valid.
+//
+// Each transform inserts one inst and kills >= 2, so the pass
+// terminates; the pipeline fixpoint catches cascades (a clone can
+// itself become a PRE member next round).
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode, irOpcodeIsCommutative };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeIdom, irDomtreeDominates };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+// ---------------------------------------------------------------------------
+// candidate grouping — open-addressed hash of expr-key -> groups -> members
+// ---------------------------------------------------------------------------
+
+struct PreGroup
+{
+    u64 key;            // hashInst(rep) — survives bucket rehash
+    IrInst* rep;        // first member; exprEq target for the class
+    IrInst** mem;
+    u32 nmem;
+    u32 capmem;
+}
+
+struct PreBucket
+{
+    u64 key;
+    PreGroup* groups;
+    u32 ngroups;
+    u32 capgroups;
+}
+
+// pointer set for "movable" inst marks
+struct PrePtrSet
+{
+    IrInst** slots;
+    u32 cap;
+    u32 n;
+}
+
+pub struct PrePass
+{
+    IrContext* ctx;
+    IrDomTree* dt;
+    bool changed;
+
+    PreBucket* buckets;
+    u32 capBuckets;
+    u32 nBuckets;   // occupied bucket count, for load-factor growth
+
+    PrePtrSet movable;
+
+    PrePass new(IrContext* ctx)
+    {
+        return PrePass {
+            .ctx = ctx,
+            .dt = null,
+            .changed = false,
+            .buckets = null,
+            .capBuckets = 0,
+            .nBuckets = 0,
+            .movable = PrePtrSet { null, 0, 0 }
+        };
+    }
+
+    void deinit()
+    {
+        if (self.buckets != null)
+        {
+            for (u32 i = 0; i < self.capBuckets; i++)
+            {
+                PreBucket* bk = &self.buckets[i];
+                if (bk->key == 0) continue;
+                for (u32 g = 0; g < bk->ngroups; g++)
+                    if (bk->groups[g].mem != null)
+                        dealloc<IrInst*>(bk->groups[g].mem);
+                if (bk->groups != null)
+                    dealloc<PreGroup>(bk->groups);
+            }
+            dealloc<PreBucket>(self.buckets);
+        }
+        if (self.movable.slots != null)
+            dealloc<IrInst*>(self.movable.slots);
+    }
+
+    // -------- hashing (same recipe as gvn) -------------------------------
+    u64 mix64(u64 x)
+    {
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDUL;
+        x ^= x >> 33;
+        x *= 0xC4CEB9FE1A85EC53UL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    u32 hashSlot(u64 key)
+    {
+        return (u32)(PrePass::mix64(key) & (u64)(self.capBuckets - 1));
+    }
+
+    // grow + rehash, preserving every group's member list. Called before
+    // each insert; grows only when the occupied-bucket load factor
+    // demands it.
+    void ensureBuckets()
+    {
+        if (self.capBuckets == 0)
+        {
+            self.capBuckets = 64;
+            self.buckets = alloc<PreBucket>((usize)64);
+            for (u32 i = 0; i < 64; i++)
+            {
+                self.buckets[i].key = 0;
+                self.buckets[i].groups = null;
+                self.buckets[i].ngroups = 0;
+                self.buckets[i].capgroups = 0;
+            }
+            return;
+        }
+        if ((self.nBuckets + 1) * 4 < self.capBuckets * 3) return;
+        u32 want = self.capBuckets * 2;
+        PreBucket* nb = alloc<PreBucket>((usize)want);
+        for (u32 i = 0; i < want; i++)
+        {
+            nb[i].key = 0;
+            nb[i].groups = null;
+            nb[i].ngroups = 0;
+            nb[i].capgroups = 0;
+        }
+        if (self.buckets != null)
+        {
+            for (u32 i = 0; i < self.capBuckets; i++)
+            {
+                PreBucket* bk = &self.buckets[i];
+                if (bk->key == 0) continue;
+                for (u32 g = 0; g < bk->ngroups; g++)
+                {
+                    PreGroup* pg = &bk->groups[g];
+                    u32 slot = (u32)(PrePass::mix64(pg->key) & (u64)(want - 1));
+                    while (nb[slot].key != 0 && nb[slot].key != pg->key)
+                        slot = (slot + 1) & (want - 1);
+                    if (nb[slot].key == 0)
+                    {
+                        nb[slot].key = pg->key;
+                        nb[slot].groups = alloc<PreGroup>((usize)2);
+                        nb[slot].ngroups = 0;
+                        nb[slot].capgroups = 2;
+                    }
+                    PreBucket* tb = &nb[slot];
+                    if (tb->ngroups >= tb->capgroups)
+                    {
+                        u32 nc = tb->capgroups * 2;
+        PreGroup* ng = alloc<PreGroup>((usize)nc);
+                        for (u32 x = 0; x < tb->ngroups; x++) ng[x] = tb->groups[x];
+                        dealloc<PreGroup>(tb->groups);
+                        tb->groups = ng;
+                        tb->capgroups = nc;
+                    }
+                    tb->groups[tb->ngroups++] = *pg;
+                }
+                if (bk->groups != null) dealloc<PreGroup>(bk->groups);
+            }
+            dealloc<PreBucket>(self.buckets);
+        }
+        self.buckets = nb;
+        self.capBuckets = want;
+        self.nBuckets = 0;
+        for (u32 i = 0; i < want; i++)
+            if (nb[i].key != 0) self.nBuckets++;
+    }
+
+    u64 hashInst(IrInst* inst)
+    {
+        u64 h = 0xCBF29CE484222325UL;
+        h ^= (u64)(u32)inst->opcode;
+        h *= 0x100000001B3UL;
+        IrType* t = inst->base.type;
+        h ^= (u64)(t != null && t->width > 0 ? (u32)t->width : 64u);
+        h *= 0x100000001B3UL;
+        h ^= (u64)inst->flags;
+        h *= 0x100000001B3UL;
+        h ^= (u64)inst->icmpPred;
+        h *= 0x100000001B3UL;
+        h ^= (u64)inst->fcmpPred;
+        h *= 0x100000001B3UL;
+        bool comm = irOpcodeIsCommutative(inst->opcode);
+        u32 k = 0;
+        if (comm && inst->nops >= 2)
+        {
+            IrValue* a = inst->ops[0];
+            IrValue* b = inst->ops[1];
+            if ((usize)a > (usize)b) { IrValue* t = a; a = b; b = t; }
+            h ^= PrePass::mix64((u64)a);
+            h *= 0x100000001B3UL;
+            h ^= PrePass::mix64((u64)b);
+            h *= 0x100000001B3UL;
+            k = 2;
+        }
+        while (k < inst->nops)
+        {
+            h ^= PrePass::mix64((u64)inst->ops[k]);
+            h *= 0x100000001B3UL;
+            k++;
+        }
+        return h;
+    }
+
+    bool exprEq(IrInst* a, IrInst* b)
+    {
+        if (a->opcode != b->opcode) return false;
+        if (a->base.type != b->base.type) return false;
+        if (a->flags != b->flags) return false;
+        if (a->icmpPred != b->icmpPred) return false;
+        if (a->fcmpPred != b->fcmpPred) return false;
+        if (a->nops != b->nops) return false;
+        bool comm = irOpcodeIsCommutative(a->opcode);
+        u32 k = 0;
+        if (comm && a->nops >= 2)
+        {
+            IrValue* a0 = a->ops[0];
+            IrValue* a1 = a->ops[1];
+            IrValue* b0 = b->ops[0];
+            IrValue* b1 = b->ops[1];
+            if ((usize)a0 > (usize)a1) { IrValue* t = a0; a0 = a1; a1 = t; }
+            if ((usize)b0 > (usize)b1) { IrValue* t = b0; b0 = b1; b1 = t; }
+            if (a0 != b0 || a1 != b1) return false;
+            k = 2;
+        }
+        while (k < a->nops)
+        {
+            if (a->ops[k] != b->ops[k]) return false;
+            k++;
+        }
+        return true;
+    }
+
+    void groupAddMember(PreGroup* pg, IrInst* inst)
+    {
+        if (pg->nmem >= pg->capmem)
+        {
+            u32 nc = pg->capmem ? pg->capmem * 2 : 4;
+            IrInst** nm = alloc<IrInst*>((usize)nc);
+            for (u32 i = 0; i < pg->nmem; i++) nm[i] = pg->mem[i];
+            if (pg->mem != null) dealloc<IrInst*>(pg->mem);
+            pg->mem = nm;
+            pg->capmem = nc;
+        }
+        pg->mem[pg->nmem++] = inst;
+    }
+
+    void addCandidate(IrInst* inst)
+    {
+        self.ensureBuckets();
+        u64 key = self.hashInst(inst);
+        u32 slot = self.hashSlot(key);
+        while (self.buckets[slot].key != 0)
+        {
+            if (self.buckets[slot].key == key)
+            {
+                PreBucket* bk = &self.buckets[slot];
+                for (u32 g = 0; g < bk->ngroups; g++)
+                {
+                    if (PrePass::exprEq(bk->groups[g].rep, inst))
+                    {
+                        self.groupAddMember(&bk->groups[g], inst);
+                        return;
+                    }
+                }
+                if (bk->ngroups >= bk->capgroups)
+                {
+                    u32 nc = bk->capgroups * 2;
+                    PreGroup* ng = alloc<PreGroup>((usize)nc);
+                    for (u32 g = 0; g < bk->ngroups; g++) ng[g] = bk->groups[g];
+                    dealloc<PreGroup>(bk->groups);
+                    bk->groups = ng;
+                    bk->capgroups = nc;
+                }
+                PreGroup* pg = &bk->groups[bk->ngroups++];
+                pg->key = key;
+                pg->rep = inst;
+                pg->mem = null;
+                pg->nmem = 0;
+                pg->capmem = 0;
+                self.groupAddMember(pg, inst);
+                return;
+            }
+            slot = (slot + 1) & (self.capBuckets - 1);
+        }
+        self.buckets[slot].key = key;
+        self.buckets[slot].groups = alloc<PreGroup>((usize)2);
+        self.buckets[slot].ngroups = 1;
+        self.buckets[slot].capgroups = 2;
+        self.nBuckets++;
+        PreGroup* pg = &self.buckets[slot].groups[0];
+        pg->key = key;
+        pg->rep = inst;
+        pg->mem = null;
+        pg->nmem = 0;
+        pg->capmem = 0;
+        self.groupAddMember(pg, inst);
+    }
+
+    // -------- movable set -------------------------------------------------
+    void movableEnsure()
+    {
+        if (self.movable.cap > 0) return;
+        self.movable.cap = 256;
+        self.movable.slots = alloc<IrInst*>((usize)256);
+        for (u32 i = 0; i < 256; i++) self.movable.slots[i] = null;
+    }
+
+    void movableGrow()
+    {
+        u32 nc = self.movable.cap * 2;
+        IrInst** ns = alloc<IrInst*>((usize)nc);
+        for (u32 i = 0; i < nc; i++) ns[i] = null;
+        for (u32 i = 0; i < self.movable.cap; i++)
+        {
+            IrInst* s = self.movable.slots[i];
+            if (s == null) continue;
+            u32 h = (u32)(PrePass::mix64((u64)s) & (u64)(nc - 1));
+            while (ns[h] != null) h = (h + 1) & (nc - 1);
+            ns[h] = s;
+        }
+        dealloc<IrInst*>(self.movable.slots);
+        self.movable.slots = ns;
+        self.movable.cap = nc;
+    }
+
+    void movableInsert(IrInst* inst)
+    {
+        self.movableEnsure();
+        if ((self.movable.n + 1) * 4 >= self.movable.cap * 3)
+            self.movableGrow();
+        u32 s = (u32)(PrePass::mix64((u64)inst) & (u64)(self.movable.cap - 1));
+        while (self.movable.slots[s] != null)
+        {
+            if (self.movable.slots[s] == inst) return;
+            s = (s + 1) & (self.movable.cap - 1);
+        }
+        self.movable.slots[s] = inst;
+        self.movable.n++;
+    }
+
+    bool movableHas(IrInst* inst)
+    {
+        if (self.movable.cap == 0) return false;
+        u32 s = (u32)(PrePass::mix64((u64)inst) & (u64)(self.movable.cap - 1));
+        while (self.movable.slots[s] != null)
+        {
+            if (self.movable.slots[s] == inst) return true;
+            s = (s + 1) & (self.movable.cap - 1);
+        }
+        return false;
+    }
+
+    // -------- candidate predicate -----------------------------------------
+    // speculate-safe pure ops: the isCseOp set minus anything that can
+    // trap or observe memory when executed on a path that never
+    // computed it (div/rem by a possibly-zero divisor, fdiv/fsqrt).
+    bool isCandidate(IrInst* inst)
+    {
+        IrOpcode op = inst->opcode;
+        switch (op)
+        {
+            IrOpcode::Add | IrOpcode::Sub | IrOpcode::Mul |
+            IrOpcode::MulHi | IrOpcode::SMulHi |
+            IrOpcode::And | IrOpcode::Or  | IrOpcode::Xor |
+            IrOpcode::Shl | IrOpcode::Ashr | IrOpcode::Lshr |
+            IrOpcode::Rotl | IrOpcode::Rotr |
+            IrOpcode::SMin | IrOpcode::SMax | IrOpcode::UMin | IrOpcode::UMax |
+            IrOpcode::Neg | IrOpcode::Not |
+            IrOpcode::Bswap | IrOpcode::CtPop | IrOpcode::CtLz | IrOpcode::CtTz |
+            IrOpcode::Abs | IrOpcode::FAbs |
+            IrOpcode::FAdd | IrOpcode::FSub | IrOpcode::FMul |
+            IrOpcode::ICmp | IrOpcode::FCmp |
+            IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext |
+            IrOpcode::FpTrunc | IrOpcode::FpExt |
+            IrOpcode::FpToSi | IrOpcode::SiToFp | IrOpcode::FpToUi | IrOpcode::UiToFp |
+            IrOpcode::Bitcast | IrOpcode::Gep | IrOpcode::Select |
+            IrOpcode::Fma => {
+                return inst->base.type != null && inst->nops > 0;
+            },
+            else => { return false; }
+        }
+    }
+
+    // -------- dominator helpers --------------------------------------------
+    bool dominatesAll(IrBlock* a, IrInst** mem, u32 n)
+    {
+        for (u32 i = 0; i < n; i++)
+        {
+            IrBlock* mb = mem[i]->parent;
+            if (mb == null) return false;
+            if (!irDomtreeDominates(self.dt, a, mb)) return false;
+        }
+        return true;
+    }
+
+    // lowest common dominator of all member blocks, or null.
+    // Walks the idom chain of the first member upward; the first
+    // candidate dominating every member is the LCA (dominator ancestors
+    // are totally ordered, so the nearest hit is the lowest).
+    IrBlock* commonDom(IrInst** mem, u32 n)
+    {
+        IrBlock* start = mem[0]->parent;
+        if (start == null) return null;
+        IrBlock* cand = start;
+        while (cand != null)
+        {
+            if (self.dominatesAll(cand, mem, n)) return cand;
+            cand = irDomtreeIdom(self.dt, cand);
+        }
+        return null;
+    }
+
+    // operand availability at end of block L (just before terminator)
+    bool operandsAvailable(IrInst* proto, IrBlock* L)
+    {
+        for (u32 k = 0; k < proto->nops; k++)
+        {
+            IrValue* op = proto->ops[k];
+            if (op == null) continue;
+            if (op->kind != IrValueKind::Inst) continue;   // const/param/global
+            IrInst* def = (IrInst*)op;
+            IrBlock* db = def->parent;
+            if (db == null) return false;
+            if (db == L)
+            {
+                // same-block def: positionally fine (we insert before
+                // the terminator) unless the def is itself movable — a
+                // later transform could replace it with a clone
+                // inserted after ours, a same-block use-before-def.
+                if (self.movableHas(def)) return false;
+                continue;
+            }
+            if (!irDomtreeDominates(self.dt, db, L)) return false;
+        }
+        return true;
+    }
+
+    // -------- transform -----------------------------------------------------
+    void transformGroup(PreGroup* pg)
+    {
+        // compact out members killed by earlier transforms this run
+        // (parent==null is the detached marker)
+        u32 w = 0;
+        for (u32 i = 0; i < pg->nmem; i++)
+            if (pg->mem[i]->parent != null) pg->mem[w++] = pg->mem[i];
+        pg->nmem = w;
+        if (w < 2) return;
+
+        // skip if some member's block dominates all member blocks —
+        // that is GVN's job (fully redundant, not partial)
+        bool dominated = false;
+        for (u32 i = 0; i < pg->nmem && !dominated; i++)
+        {
+            if (self.dominatesAll(pg->mem[i]->parent, pg->mem, pg->nmem))
+                dominated = true;
+        }
+        if (dominated) return;
+
+        IrBlock* L = self.commonDom(pg->mem, pg->nmem);
+        if (L == null || L->ninsts == 0) return;
+
+        IrInst* proto = pg->mem[0];
+        if (!self.operandsAvailable(proto, L)) return;
+
+        // clone the expression into end of L, before the terminator
+        IrInst* term = L->insts[L->ninsts - 1];
+        IrValue** ops = alloc<IrValue*>((usize)(proto->nops > 0 ? proto->nops : 1));
+        for (u32 k = 0; k < proto->nops; k++) ops[k] = proto->ops[k];
+        IrInst* c = self.ctx->createInst(proto->opcode, proto->base.type,
+            ops, proto->nops,
+            (u64)(u32)proto->icmpPred, (u64)(u32)proto->fcmpPred);
+        dealloc<IrValue*>(ops);
+        if (c == null) return;
+        c->flags = proto->flags;
+        if (!proto->debugLoc.file.isEmpty())
+            c->setDebugLoc(proto->debugLoc.file, proto->debugLoc.line, proto->debugLoc.col);
+        L->insertBefore(c, term);
+        for (u32 k = 0; k < c->nops; k++)
+            if (c->ops[k] != null) c->ops[k]->addUser(c);
+
+        // fold every member that is still exprEq into the clone —
+        // operand rewrites from earlier transforms this run keep
+        // members mutually equal, but re-verify before replacing
+        for (u32 i = 0; i < pg->nmem; i++)
+        {
+            IrInst* m = pg->mem[i];
+            if (m->parent == null) continue;
+            if (!PrePass::exprEq(proto, m)) continue;
+            m->base.replaceAllUses(&c->base);
+            m->kill();
+        }
+        self.changed = true;
+        if (gVerbose) eprintln("pre: hoisted expr into dominator block");
+    }
+
+    bool run(IrFunc* f)
+    {
+        if (f == null || f->nblocks == 0) return false;
+        self.dt = irDomtreeNew(f);
+        if (self.dt == null) return false;
+
+        // phase A: collect candidates into expr groups
+        for (u32 bi = 0; bi < f->nblocks; bi++)
+        {
+            IrBlock* bb = f->blocks[bi];
+            if (bb == null) continue;
+            for (u32 ii = 0; ii < bb->ninsts; ii++)
+            {
+                IrInst* inst = bb->insts[ii];
+                if (inst == null) continue;
+                if (!self.isCandidate(inst)) continue;
+                self.addCandidate(inst);
+            }
+        }
+
+        // phase B: mark every member of a multi-member group movable —
+        // conservative superset (includes groups the dominance check
+        // will skip); over-marking only loses a little optimization.
+        for (u32 i = 0; i < self.capBuckets; i++)
+        {
+            PreBucket* bk = &self.buckets[i];
+            if (bk->key == 0) continue;
+            for (u32 g = 0; g < bk->ngroups; g++)
+            {
+                PreGroup* pg = &bk->groups[g];
+                if (pg->nmem < 2) continue;
+                for (u32 m = 0; m < pg->nmem; m++)
+                    self.movableInsert(pg->mem[m]);
+            }
+        }
+
+        // phase C: transform eligible groups
+        for (u32 i = 0; i < self.capBuckets; i++)
+        {
+            PreBucket* bk = &self.buckets[i];
+            if (bk->key == 0) continue;
+            for (u32 g = 0; g < bk->ngroups; g++)
+                self.transformGroup(&bk->groups[g]);
+        }
+
+        irDomtreeFree(self.dt);
+        self.dt = null;
+        return self.changed;
+    }
+}
+
+pub bool muvmPassPre(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    PrePass pass = PrePass::new(ctx);
+    bool r = pass.run(func);
+    pass.deinit();
+    return r;
+}
