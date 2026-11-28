@@ -1,0 +1,785 @@
+#[[no_drop_all]]
+// Loop versioning — alias-check duplication (LLVM LoopVersioning /
+// GCC tree_ssa_loop_version intent).
+//
+// When an innermost natural loop contains a load/store pair whose
+// addresses are unit-stride IV geps and whose bases may alias, the
+// vectorizer must reject. This pass instead clones the loop:
+//
+//   preheader:  <runtime non-overlap checks>
+//               cond_br ok, fastHeader, header     (header = slow/orig)
+//   fastHeader: cloned loop — metadata records the proven
+//               non-aliasing (base,extent) pairs for the vectorizer
+//   header:     original loop, unchanged
+//
+// Both versions share exit blocks; exit phis gain the clone's
+// (value,pred) pairs. The check is conservative: byte ranges
+// [base, base+extent) must be disjoint, computed as
+//   endA <=u baseB  ||  endB <=u baseA        (ptr icmp, unsigned)
+//
+// v1 gates (any failure skips the loop):
+//   - single detected latch per header, real preheader (one outside
+//     block ending `br header`)
+//   - constant trip count from the canonical IV shape (phi i64 0->+1,
+//     icmp vs ConstInt bound) — same shape simd_vec requires, so a
+//     versioned loop is one the vectorizer could actually take
+//   - alias pair: store addr and load addr are `gep base, iv` with
+//     the SAME iv phi, AA reports MayAlias, bases are ptr values
+//     defined outside the loop and dominating the preheader
+//   - extent = tripCount * gepStride + accessSize, all constants
+//
+// The fast header is named `lvf.<funcid>.<n>` and carries
+// !lv.aK/!lv.bK/!lv.eaK/!lv.ebK inst metadata — the channel
+// simd_vec reads via versionedNoAlias.
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode, IrICmpPred };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual, FunctionAnalysisCache };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeDominates };
+import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
+import muvm::passes::alias_analysis { AliasAnalysis };
+import muvm::irMetadata { attachInstMetadata, addInt, addIRValue, MetadataSet };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+const u32 LV_MAX_PAIRS = 4;
+
+struct LvAliasPair
+{
+    IrValue* baseA;   // load-side base ptr
+    u64 extentA;
+    IrValue* baseB;   // store-side base ptr
+    u64 extentB;
+}
+
+
+// parallel-array value map: original inst -> clone inst
+struct VMap
+{
+    IrInst** keys;
+    IrInst** vals;
+    u32 n;
+    u32 cap;
+}
+
+void vmapPut(VMap* m, IrInst* k, IrInst* v)
+{
+    if (m->n >= m->cap)
+    {
+        u32 nc = m->cap ? m->cap * 2 : 64;
+        IrInst** nk = alloc<IrInst*>((usize)nc);
+        IrInst** nv = alloc<IrInst*>((usize)nc);
+        for (u32 i = 0; i < m->n; i++) { nk[i] = m->keys[i]; nv[i] = m->vals[i]; }
+        if (m->keys) dealloc<IrInst*>(m->keys);
+        if (m->vals) dealloc<IrInst*>(m->vals);
+        m->keys = nk; m->vals = nv; m->cap = nc;
+    }
+    m->keys[m->n] = k; m->vals[m->n] = v; m->n++;
+}
+
+IrInst* vmapGet(VMap* m, IrInst* k)
+{
+    for (u32 i = m->n; i > 0; i--)
+        if (m->keys[i - 1] == k) return m->vals[i - 1];
+    return null;
+}
+
+IrBlock* blkMapGet(IrBlock** keys, IrBlock** vals, u32 n, IrBlock* k)
+{
+    for (u32 i = 0; i < n; i++)
+        if (keys[i] == k) return vals[i];
+    return null;
+}
+
+// u64 -> decimal into buf (>=20 bytes); returns length
+u32 u64dec(u64 v, u8* buf)
+{
+    u8[20] tmp;
+    u32 tn = 0;
+    if (v == 0) { buf[0] = '0'; return 1; }
+    while (v > 0) { tmp[tn++] = (u8)('0' + (v % 10)); v = v / 10; }
+    u32 n = 0;
+    while (tn > 0) { tn--; buf[n++] = tmp[tn]; }
+    return n;
+}
+
+pub struct LoopVerPass
+{
+    IrContext* ctx;
+    IrFunc* func;
+    IrDomTree* dt;
+    AliasAnalysis* aa;
+    bool ownAA;
+    u64 versioned;
+    u32 serial;
+
+    LoopVerPass new(IrContext* ctx, IrFunc* f)
+    {
+        return LoopVerPass {
+            .ctx = ctx, .func = f, .dt = null, .aa = null,
+            .ownAA = false, .versioned = 0, .serial = 0
+        };
+    }
+
+    bool inLoop(IrLoop* lp, IrBlock* b)
+    {
+        for (u32 i = 0; i < lp->nblocks; i++)
+            if (lp->blocks[i] == b) return true;
+        return false;
+    }
+
+    u32 typeSize(IrType* t)
+    {
+        if (t == null) return 0;
+        return self.ctx->irTypeSizeOf(t);
+    }
+
+    // byte stride of a single-index gep's index operand (same rule as
+    // memidiom): Array/Vector/Ptr pointees scale by element size,
+    // scalar pointees and bare ptr are raw byte offsets
+    u32 gepStride(IrInst* gep)
+    {
+        IrType* bt = gep->ops[0] != null ? gep->ops[0]->type : null;
+        IrType* t = null;
+        if (bt != null && bt->kind == IrTypeKind::Ptr) t = bt->elem;
+        else t = bt;
+        if (t == null) return 1;
+        if (t->kind == IrTypeKind::Array || t->kind == IrTypeKind::Vector ||
+            t->kind == IrTypeKind::Ptr)
+        {
+            if (t->elem == null) return 0;
+            return self.ctx->irTypeSizeOf(t->elem);
+        }
+        return 1;
+    }
+
+    // single outside predecessor of the loop: one block ending `br
+    // header`; returns it or null
+    IrBlock* findPreheader(IrLoop* lp)
+    {
+        IrBlock* pre = null;
+        for (u32 bi = 0; bi < self.func->nblocks; bi++)
+        {
+            IrBlock* b = self.func->blocks[bi];
+            if (b == null || self.inLoop(lp, b)) continue;
+            for (u32 si = 0; si < b->nsuccs; si++)
+            {
+                if (!self.inLoop(lp, b->succs[si])) continue;
+                if (b->succs[si] != lp->header) return null;
+                if (pre != null && pre != b) return null;
+                pre = b;
+            }
+        }
+        if (pre == null) return null;
+        if (pre->ninsts == 0) return null;
+        IrInst* tm = pre->insts[pre->ninsts - 1];
+        if (tm == null || tm->opcode != IrOpcode::Br || tm->nops < 1) return null;
+        if ((IrBlock*)tm->ops[0] != lp->header) return null;
+        return pre;
+    }
+
+    // canonical IV: header phi i64 0 -> +1, icmp vs ConstInt bound.
+    // Returns trip count or 0xFFFFFFFF.
+    u32 loopTripCount(IrLoop* lp, IrValue** ivOut)
+    {
+        *ivOut = null;
+        for (u32 ii = 0; ii < lp->header->ninsts; ii++)
+        {
+            IrInst* phi = lp->header->insts[ii];
+            if (phi->opcode != IrOpcode::Phi) continue;
+            bool startZero = false;
+            bool hasInc = false;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrValue* val = phi->ops[pi];
+                IrBlock* pred = (IrBlock*)phi->ops[pi + 1];
+                if (pred == lp->latch)
+                {
+                    if (val == null || val->kind != IrValueKind::Inst) continue;
+                    IrInst* step = (IrInst*)val;
+                    if (step->opcode == IrOpcode::Add && step->nops == 2 &&
+                        (step->ops[0] == &phi->base || step->ops[1] == &phi->base))
+                    {
+                        IrValue* k = (step->ops[0] == &phi->base) ? step->ops[1] : step->ops[0];
+                        if (k != null && k->kind == IrValueKind::ConstInt && k->valData == 1)
+                            hasInc = true;
+                    }
+                }
+                else if (!self.inLoop(lp, pred))
+                {
+                    if (val != null && val->kind == IrValueKind::ConstInt && val->valData == 0)
+                        startZero = true;
+                }
+            }
+            if (!startZero || !hasInc) continue;
+            // find `icmp pred phi, CONST` whose user is a cond_br with
+            // one in-loop and one out-of-loop successor
+            for (u32 bi = 0; bi < lp->nblocks; bi++)
+            {
+                IrBlock* bb = lp->blocks[bi];
+                for (u32 ci = 0; ci + 1 < bb->ninsts; ci++)
+                {
+                    IrInst* cmp = bb->insts[ci];
+                    if (cmp->opcode != IrOpcode::ICmp || cmp->nops != 2) continue;
+                    bool p0 = cmp->ops[0] == &phi->base;
+                    bool p1 = cmp->ops[1] == &phi->base;
+                    if (!p0 && !p1) continue;
+                    IrValue* other = p0 ? cmp->ops[1] : cmp->ops[0];
+                    if (other == null || other->kind != IrValueKind::ConstInt) continue;
+                    if (other->valData == 0 || other->valData > 0xFFFFFFFE) continue;
+                    if (cmp->icmpPred != IrICmpPred::Slt && cmp->icmpPred != IrICmpPred::Ult &&
+                        cmp->icmpPred != IrICmpPred::Sgt && cmp->icmpPred != IrICmpPred::Ugt)
+                        continue;
+                    if (cmp->base.nusers != 1) continue;
+                    IrInst* br = cmp->base.users[0];
+                    if (br->opcode != IrOpcode::CondBr || br->nops < 3) continue;
+                    IrBlock* tT = (IrBlock*)br->ops[1];
+                    IrBlock* fT = (IrBlock*)br->ops[2];
+                    bool tIn = self.inLoop(lp, tT);
+                    bool fIn = self.inLoop(lp, fT);
+                    if (tIn == fIn) continue;
+                    *ivOut = &phi->base;
+                    return (u32)other->valData;
+                }
+            }
+        }
+        return 0xFFFFFFFF;
+    }
+
+    // is `v` usable in the preheader (defined outside the loop and
+    // dominating it)?
+    bool baseOk(IrLoop* lp, IrBlock* pre, IrValue* v)
+    {
+        if (v == null) return false;
+        if (v->kind != IrValueKind::Inst) return true;   // arg/const/global
+        IrInst* d = (IrInst*)v;
+        IrBlock* db = d->parent;
+        if (db == null) return false;
+        if (self.inLoop(lp, db)) return false;
+        return irDomtreeDominates(self.dt, db, pre);
+    }
+
+    // gep `gep base, iv` where iv is the loop phi — returns the gep or
+    // null. stride/extent filled by caller.
+    IrInst* ivGep(IrValue* addr, IrValue* iv, IrLoop* lp)
+    {
+        if (addr == null || addr->kind != IrValueKind::Inst) return null;
+        IrInst* g = (IrInst*)addr;
+        if (g->opcode != IrOpcode::Gep || g->nops != 2) return null;
+        if (g->ops[1] != iv) return null;
+        return g;
+    }
+
+    // find up to LV_MAX_PAIRS aliasing (loadBase,storeBase) unit-stride
+    // pairs in the loop. Fills pairs; returns count.
+    u32 findAliasPairs(IrLoop* lp, IrValue* iv, u32 trip, LvAliasPair* pairs)
+    {
+        u32 np = 0;
+        for (u32 bi = 0; bi < lp->nblocks && np < LV_MAX_PAIRS; bi++)
+        {
+            IrBlock* bb = lp->blocks[bi];
+            for (u32 ii = 0; ii < bb->ninsts && np < LV_MAX_PAIRS; ii++)
+            {
+                IrInst* st = bb->insts[ii];
+                if (st == null || st->opcode != IrOpcode::Store || st->nops < 2) continue;
+                IrInst* sg = self.ivGep(st->ops[1], iv, lp);
+                if (sg == null) continue;
+                IrValue* sBase = sg->ops[0];
+                if (sBase == null || sBase->kind != IrValueKind::Inst &&
+                    sBase->kind != IrValueKind::Arg) continue;
+                u32 sStride = self.gepStride(sg);
+                if (sStride == 0) continue;
+                // access width = the stored value's type size
+                u32 sSize = self.typeSize(st->ops[0] != null ? st->ops[0]->type : null);
+                if (sSize == 0) sSize = 1;
+                u64 sExt = (u64)trip * (u64)sStride + (u64)sSize;
+
+                // find a load in the loop whose addr gep shares the iv
+                // and may alias the store address
+                for (u32 bj = 0; bj < lp->nblocks && np < LV_MAX_PAIRS; bj++)
+                {
+                    IrBlock* lb = lp->blocks[bj];
+                    for (u32 jj = 0; jj < lb->ninsts && np < LV_MAX_PAIRS; jj++)
+                    {
+                        IrInst* ld = lb->insts[jj];
+                        if (ld == null || ld->opcode != IrOpcode::Load || ld->nops < 1) continue;
+                        IrInst* lg = self.ivGep(ld->ops[0], iv, lp);
+                        if (lg == null) continue;
+                        IrValue* lBase = lg->ops[0];
+                        if (lBase == null) continue;
+                        // ptr icmp needs identical types — skip mixed
+                        // ptr-elem pairs rather than emit a bad compare
+                        if (sBase->type != null && lBase->type != null &&
+                            !irTypeEqual(sBase->type, lBase->type)) continue;
+                        if (!self.aa->isNoAlias(ld->ops[0], st->ops[1]))
+                        {
+                            // record the BASE-level pair with extents
+                            u32 lStride = self.gepStride(lg);
+                            if (lStride == 0) continue;
+                            u32 lSize = self.typeSize(ld->base.type);
+                            if (lSize == 0) lSize = 1;
+                            u64 lExt = (u64)trip * (u64)lStride + (u64)lSize;
+                            pairs[np].baseA = lBase;
+                            pairs[np].extentA = lExt;
+                            pairs[np].baseB = sBase;
+                            pairs[np].extentB = sExt;
+                            np++;
+                            break;   // one load per store is enough
+                        }
+                    }
+                }
+            }
+        }
+        return np;
+    }
+
+    // map an operand value for the clone: insts defined inside the
+    // loop become their clones; everything else is shared.
+    IrValue* mapVal(VMap* vm, IrLoop* lp, IrValue* v)
+    {
+        if (v == null) return null;
+        if (v->kind == IrValueKind::Inst)
+        {
+            IrInst* d = (IrInst*)v;
+            if (d->parent != null && self.inLoop(lp, d->parent))
+            {
+                IrInst* c = vmapGet(vm, d);
+                if (c != null) return &c->base;
+            }
+        }
+        return v;
+    }
+
+    // clone loop lp; returns the clone header. Exit-block phis gain
+    // clone pairs. Assumes all gates already passed.
+    IrBlock* cloneLoop(IrLoop* lp, IrBlock* pre, u32 tag)
+    {
+        u32 nb = lp->nblocks;
+        IrBlock** cb = alloc<IrBlock*>((usize)nb);
+        for (u32 i = 0; i < nb; i++)
+        {
+            // unique label: lvf<tag>_<blockidx>
+            u8[64] buf;
+            u32 n = 0;
+            buf[n++] = 'l'; buf[n++] = 'v'; buf[n++] = 'f';
+            buf[n++] = '_';
+            n += u64dec((u64)tag, buf + n);
+            buf[n++] = '_';
+            n += u64dec((u64)i, buf + n);
+            str nm = str::fromParts((u8*)buf, (usize)n);
+            IrBlock* nb2 = self.ctx->createBlock(nm);
+            self.func->addBlock(nb2);
+            cb[i] = nb2;
+        }
+
+        VMap vm = VMap { .keys = null, .vals = null, .n = 0, .cap = 0 };
+
+        // pass 1: clone every inst as an empty shell (ops filled later)
+        for (u32 i = 0; i < nb; i++)
+        {
+            IrBlock* B = lp->blocks[i];
+            IrBlock* C = cb[i];
+            for (u32 ii = 0; ii < B->ninsts; ii++)
+            {
+                IrInst* o = B->insts[ii];
+                IrInst* c = self.ctx->createInst(o->opcode, o->base.type, null, 0, 0, 0);
+                c->flags = o->flags;
+                c->icmpPred = o->icmpPred;
+                c->fcmpPred = o->fcmpPred;
+                C->addInst(c);
+                vmapPut(&vm, o, c);
+            }
+        }
+
+        // pass 2: fill operands
+        for (u32 i = 0; i < nb; i++)
+        {
+            IrBlock* B = lp->blocks[i];
+            IrBlock* C = cb[i];
+            for (u32 ii = 0; ii < B->ninsts && ii < C->ninsts; ii++)
+            {
+                IrInst* o = B->insts[ii];
+                IrInst* c = C->insts[ii];
+                if (c->ops != null) dealloc<IrValue*>(c->ops);   // shell's size-1 buf
+                c->ops = null; c->nops = 0; c->capOps = 0;
+                if (o->opcode == IrOpcode::Phi)
+                {
+                    // pairs (value, predblock)
+                    u32 npairs = o->nops / 2;
+                    IrValue** ops = alloc<IrValue*>((usize)(npairs * 2));
+                    for (u32 pi = 0; pi < npairs; pi++)
+                    {
+                        IrValue* v = o->ops[2 * pi];
+                        IrBlock* pb = (IrBlock*)o->ops[2 * pi + 1];
+                        IrValue* mv = self.mapVal(&vm, lp, v);
+                        IrBlock* mpb;
+                        if (pb != null && self.inLoop(lp, pb))
+                            mpb = blkMapGet(lp->blocks, cb, nb, pb);
+                        else mpb = pb;
+                        if (mpb == null) mpb = pb;
+                        ops[2 * pi] = mv;
+                        ops[2 * pi + 1] = &mpb->base;
+                    }
+                    // attach ops manually (createInst already allocated
+                    // none — assign directly)
+                    c->ops = ops;
+                    c->nops = npairs * 2;
+                    c->capOps = npairs * 2;
+                    for (u32 pi = 0; pi < npairs; pi++)
+                    {
+                        if (ops[2 * pi] != null) ops[2 * pi]->addUser(c);
+                        if (ops[2 * pi + 1] != null) ops[2 * pi + 1]->addUser(c);
+                    }
+                }
+                else
+                {
+                    u32 nops = o->nops;
+                    IrValue** ops = alloc<IrValue*>((usize)(nops > 0 ? nops : 1));
+                    for (u32 oi = 0; oi < nops; oi++)
+                    {
+                        IrValue* ov = o->ops[oi];
+                        if (ov == null) { ops[oi] = null; continue; }
+                        if (ov->kind == IrValueKind::Block)
+                        {
+                            IrBlock* tb = (IrBlock*)ov;
+                            IrBlock* mc = blkMapGet(lp->blocks, cb, nb, tb);
+                            ops[oi] = &((mc != null ? mc : tb)->base);
+                        }
+                        else ops[oi] = self.mapVal(&vm, lp, ov);
+                    }
+                    c->ops = ops;
+                    c->nops = nops;
+                    c->capOps = nops;
+                    for (u32 oi = 0; oi < nops; oi++)
+                        if (ops[oi] != null) ops[oi]->addUser(c);
+                }
+            }
+        }
+
+        // wire clone succs/preds from terminator block operands
+        for (u32 i = 0; i < nb; i++)
+        {
+            IrBlock* C = cb[i];
+            if (C->ninsts == 0) continue;
+            IrInst* t = C->insts[C->ninsts - 1];
+            // collect distinct block targets
+            for (u32 oi = 0; oi < t->nops; oi++)
+            {
+                IrValue* ov = t->ops[oi];
+                if (ov == null || ov->kind != IrValueKind::Block) continue;
+                IrBlock* tb = (IrBlock*)ov;
+                // dedup within this terminator's target list
+                bool dup = false;
+                for (u32 sj = 0; sj < C->nsuccs; sj++)
+                    if (C->succs[sj] == tb) { dup = true; break; }
+                if (!dup) C->addSucc(tb);
+            }
+        }
+
+        // exit-phi pairs: for each clone block edge to an outside
+        // block T, each phi in T with incoming (v, origB) gains
+        // (mapVal(v), cloneB)
+        for (u32 i = 0; i < nb; i++)
+        {
+            IrBlock* B = lp->blocks[i];
+            IrBlock* C = cb[i];
+            for (u32 si = 0; si < C->nsuccs; si++)
+            {
+                IrBlock* T = C->succs[si];
+                if (T == null || self.inLoop(lp, T)) continue;
+                // find phis in T with incoming pred == B
+                for (u32 ti = 0; ti < T->ninsts; ti++)
+                {
+                    IrInst* phi = T->insts[ti];
+                    if (phi == null || phi->opcode != IrOpcode::Phi) break;
+                    for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+                    {
+                        IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                        if (pb != B) continue;
+                        IrValue* mv = self.mapVal(&vm, lp, phi->ops[pi]);
+                        // append (mv, C) pair
+                        u32 nn = phi->nops + 2;
+                        IrValue** no = alloc<IrValue*>((usize)nn);
+                        for (u32 x = 0; x < phi->nops; x++) no[x] = phi->ops[x];
+                        no[nn - 2] = mv;
+                        no[nn - 1] = &C->base;
+                        dealloc<IrValue*>(phi->ops);
+                        phi->ops = no;
+                        phi->nops = nn;
+                        phi->capOps = nn;
+                        if (mv != null) mv->addUser(phi);
+                        (&C->base)->addUser(phi);
+                        break;   // one pair per (phi, origB)
+                    }
+                }
+            }
+        }
+
+        if (vm.keys != null) dealloc<IrInst*>(vm.keys);
+        if (vm.vals != null) dealloc<IrInst*>(vm.vals);
+        (void)pre; (void)tag;
+        // clone header is cb[index of lp->header]
+        for (u32 i = 0; i < nb; i++)
+            if (lp->blocks[i] == lp->header) return cb[i];
+        return null;
+    }
+
+    // ---- check emission -----------------------------------------------
+
+    // insert inst before pre's terminator
+    void insBeforeTerm(IrBlock* pre, IrInst* inst)
+    {
+        if (pre->ninsts == 0) { pre->addInst(inst); return; }
+        pre->insertBefore(inst, pre->insts[pre->ninsts - 1]);
+    }
+
+    // emit `endX = gep baseX, extentX` ; `icmp ule ptr endX, baseY` ;
+    // or-combine across pairs; returns the i1 "ok" value or null.
+    IrValue* emitChecks(IrBlock* pre, LvAliasPair* pairs, u32 np)
+    {
+        IrInst* term = pre->insts[pre->ninsts - 1];
+        IrValue* okAll = null;
+        for (u32 i = 0; i < np; i++)
+        {
+            // endA = gep baseA, extentA ; endB = gep baseB, extentB
+            // (gep result type = base ptr type, matching body geps)
+            IrValue* eA = null;
+            IrValue* eB = null;
+            {
+                IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), pairs[i].extentA);
+                IrValue** ga = alloc<IrValue*>((usize)2);
+                ga[0] = pairs[i].baseA; ga[1] = ka;
+                IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseA->type, ga, 2, 0, 0);
+                dealloc<IrValue*>(ga);
+                pairs[i].baseA->addUser(ge); ka->addUser(ge);
+                self.insBeforeTerm(pre, ge);
+                eA = &ge->base;
+            }
+            {
+                IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), pairs[i].extentB);
+                IrValue** gb = alloc<IrValue*>((usize)2);
+                gb[0] = pairs[i].baseB; gb[1] = kb;
+                IrInst* ge = self.ctx->createInst(IrOpcode::Gep, pairs[i].baseB->type, gb, 2, 0, 0);
+                dealloc<IrValue*>(gb);
+                pairs[i].baseB->addUser(ge); kb->addUser(ge);
+                self.insBeforeTerm(pre, ge);
+                eB = &ge->base;
+            }
+            // c1 = icmp ule ptr eA, baseB  (A-range ends before B starts)
+            // c2 = icmp ule ptr eB, baseA
+            IrValue* c1 = null;
+            IrValue* c2 = null;
+            {
+                IrValue** co = alloc<IrValue*>((usize)2);
+                co[0] = eA; co[1] = pairs[i].baseB;
+                IrInst* ci = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), co, 2, (u64)IrICmpPred::Ule, 0);
+                dealloc<IrValue*>(co);
+                eA->addUser(ci); pairs[i].baseB->addUser(ci);
+                self.insBeforeTerm(pre, ci);
+                c1 = &ci->base;
+            }
+            {
+                IrValue** co = alloc<IrValue*>((usize)2);
+                co[0] = eB; co[1] = pairs[i].baseA;
+                IrInst* ci = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), co, 2, (u64)IrICmpPred::Ule, 0);
+                dealloc<IrValue*>(co);
+                eB->addUser(ci); pairs[i].baseA->addUser(ci);
+                self.insBeforeTerm(pre, ci);
+                c2 = &ci->base;
+            }
+            // okPair = or i1 c1, c2
+            IrValue* okp = null;
+            {
+                IrValue** oo = alloc<IrValue*>((usize)2);
+                oo[0] = c1; oo[1] = c2;
+                IrInst* oi = self.ctx->createInst(IrOpcode::Or, self.ctx->tyInt(1), oo, 2, 0, 0);
+                dealloc<IrValue*>(oo);
+                c1->addUser(oi); c2->addUser(oi);
+                self.insBeforeTerm(pre, oi);
+                okp = &oi->base;
+            }
+            if (okAll == null) okAll = okp;
+            else
+            {
+                IrValue** ao = alloc<IrValue*>((usize)2);
+                ao[0] = okAll; ao[1] = okp;
+                IrInst* ai = self.ctx->createInst(IrOpcode::And, self.ctx->tyInt(1), ao, 2, 0, 0);
+                dealloc<IrValue*>(ao);
+                okAll->addUser(ai); okp->addUser(ai);
+                self.insBeforeTerm(pre, ai);
+                okAll = &ai->base;
+            }
+        }
+        return okAll;
+    }
+
+    // record proven pairs on the fast header's first inst so the
+    // vectorizer can treat those base ranges as non-aliasing.
+    void markFastHeader(IrBlock* fastHdr, LvAliasPair* pairs, u32 np)
+    {
+        if (fastHdr->ninsts == 0) return;
+        IrInst* anchor = fastHdr->insts[0];
+        MetadataSet* md = attachInstMetadata(anchor);
+        for (u32 i = 0; i < np; i++)
+        {
+            // keys: lv.a<i>, lv.b<i>, lv.ea<i>, lv.eb<i> — i is small
+            u8[8] kb;
+            // a
+            u32 n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.'; kb[n++] = 'a';
+            kb[n++] = (u8)('0' + i);
+            addIRValue(md, str::fromParts((u8*)kb, (usize)n), pairs[i].baseA);
+            // b
+            n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.'; kb[n++] = 'b';
+            kb[n++] = (u8)('0' + i);
+            addIRValue(md, str::fromParts((u8*)kb, (usize)n), pairs[i].baseB);
+            // ea
+            n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
+            kb[n++] = 'e'; kb[n++] = 'a'; kb[n++] = (u8)('0' + i);
+            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].extentA);
+            // eb
+            n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
+            kb[n++] = 'e'; kb[n++] = 'b'; kb[n++] = (u8)('0' + i);
+            addInt(md, str::fromParts((u8*)kb, (usize)n), (usize)pairs[i].extentB);
+        }
+        addInt(md, "lv.n", (usize)np);
+    }
+
+    bool versionLoop(IrLoop* lp)
+    {
+        if (lp == null || lp->header == null) return false;
+        // already versioned? header name prefix lvf
+        str hn = lp->header->base.name;
+        if (hn.len >= 3)
+        {
+            if (hn.ptr[0] == 'l' && hn.ptr[1] == 'v' && hn.ptr[2] == 'f') return false;
+        }
+        IrBlock* pre = self.findPreheader(lp);
+        if (pre == null) return false;
+        IrValue* iv = null;
+        u32 trip = self.loopTripCount(lp, &iv);
+        if (trip == 0xFFFFFFFF || trip < 2) return false;
+        if (iv == null) return false;
+        // bases must be usable in preheader
+        LvAliasPair[LV_MAX_PAIRS] pairs;
+        u32 np = self.findAliasPairs(lp, iv, trip, pairs);
+        if (np == 0) return false;
+        for (u32 i = 0; i < np; i++)
+        {
+            if (!self.baseOk(lp, pre, pairs[i].baseA) ||
+                !self.baseOk(lp, pre, pairs[i].baseB)) return false;
+        }
+
+        // clone
+        self.serial++;
+        IrBlock* fastHdr = self.cloneLoop(lp, pre, self.serial * 1000 + lp->nblocks);
+        if (fastHdr == null) return false;
+
+        // emit checks into preheader before its terminator
+        IrValue* ok = self.emitChecks(pre, pairs, np);
+        if (ok == null) return false;
+
+        // rewrite preheader terminator: br header -> cond_br ok,
+        // fastHdr, header
+        IrInst* pt = pre->insts[pre->ninsts - 1];
+        if (pt == null || pt->opcode != IrOpcode::Br) return false;
+        IrValue** cops = alloc<IrValue*>((usize)3);
+        cops[0] = ok;
+        cops[1] = &fastHdr->base;
+        cops[2] = &lp->header->base;
+        IrInst* cb = self.ctx->createInst(IrOpcode::CondBr, self.ctx->tyVoid(), cops, 3, 0, 0);
+        dealloc<IrValue*>(cops);
+        ok->addUser(cb);
+        (&fastHdr->base)->addUser(cb);
+        (&lp->header->base)->addUser(cb);
+        pt->erase();
+        pre->addInst(cb);
+        // succs were [header]; addSucc appended fastHdr -> [header,
+        // fastHdr]. The parser builds succs in terminator operand
+        // order (true target first), so swap to [fastHdr, header] —
+        // otherwise the printer's RPO differs from a reparse.
+        pre->addSucc(fastHdr);
+        if (pre->nsuccs == 2)
+        {
+            IrBlock* t = pre->succs[0];
+            pre->succs[0] = pre->succs[1];
+            pre->succs[1] = t;
+        }
+        // header keeps pred pre (slow edge); fastHdr got pred via addSucc
+
+        self.markFastHeader(fastHdr, pairs, np);
+        self.versioned++;
+        if (gVerbose)
+            eprintln("loopver: versioned loop @{} ({} alias pair(s))",
+                lp->header->base.name, np);
+        return true;
+    }
+
+    bool run()
+    {
+        if (self.func == null || self.func->nblocks == 0) return false;
+        // shared AA cache — same pattern as simd_vec
+        FunctionAnalysisCache* cache = self.ctx->getOrCreateAnalysisCache(self.func);
+        AliasAnalysis* aaPtr = (AliasAnalysis*)cache->aliasAnalysis;
+        AliasAnalysis aaOwned = AliasAnalysis::new(self.ctx);
+        if (aaPtr != null && cache->generation == self.ctx->analysisGeneration)
+        {
+            self.aa = aaPtr;
+            self.ownAA = false;
+        }
+        else
+        {
+            aaOwned.analyze(self.func);
+            self.aa = &aaOwned;
+            self.ownAA = true;
+        }
+
+        // version one loop at a time; CFG changes invalidate both the
+        // loop list and the domtree, so re-detect/rebuild after each
+        // success (lvf headers are skipped by name, so this terminates)
+        bool didAny = false;
+        while (true)
+        {
+            if (self.dt == null) self.dt = irDomtreeNew(self.func);
+            IrLoop** loops = irLoopDetectNatural(self.func);
+            bool did = false;
+            if (loops != null)
+            {
+                for (u32 i = 0; loops[i] != null; i++)
+                {
+                    bool dupHdr = false;
+                    for (u32 j = i + 1; loops[j] != null; j++)
+                        if (loops[j]->header == loops[i]->header)
+                        { dupHdr = true; break; }
+                    if (dupHdr) continue;
+                    if (self.versionLoop(loops[i]))
+                    {
+                        irDomtreeFree(self.dt);
+                        self.dt = null;
+                        did = true; didAny = true;
+                        break;   // stale loop list — re-detect
+                    }
+                }
+                irLoopDestroy(loops);
+            }
+            if (!did) break;
+        }
+        if (self.dt != null) { irDomtreeFree(self.dt); self.dt = null; }
+        if (self.ownAA && self.aa != null)
+            self.aa->deinit();
+        if (gVerbose && self.versioned > 0)
+            eprintln("loopver: {} loop(s) versioned", self.versioned);
+        return didAny;
+    }
+}
+
+pub bool muvmPassLoopVer(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    LoopVerPass pass = LoopVerPass::new(ctx, func);
+    return pass.run();
+}
