@@ -1,0 +1,229 @@
+#[[no_drop_all]]
+// Constraint elimination — dominator-edge icmp facts.
+//
+// LLVM constraint-elimination / GCC EVRP-edge subset. When a block P
+// ends in `cond_br` on an `icmp` value %c, the true successor knows
+// %c == true and the false successor knows %c == false for the whole
+// dynamic extent of that edge. If the successor has a single
+// predecessor (P), every execution reaching its dominator subtree came
+// through that edge, so the fact is sound to propagate down the whole
+// subtree — including across loop iterations, since the SSA operands
+// are re-established consistently on every pass through the edge.
+//
+// Inside the subtree, any `icmp` with the same operands and a
+// compatible predicate folds to a constant:
+//   same pred        -> fact value
+//   swapped operands -> swap(pred) then compare
+//   inverse pred     -> !fact value
+//
+// V1 scope: integer ICmp only (no FCmp, no range implication between
+// different predicates — `ult` does not teach `ule` yet).
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode, IrICmpPred };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeChildCount, irDomtreeChild };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+struct CeFact
+{
+    IrInst* cmp;    // the dominating icmp inst (operand+pred source)
+    u64 val;        // 1 on the true edge, 0 on the false edge
+}
+
+pub struct ConstraintPass
+{
+    IrContext* ctx;
+    CeFact* facts;
+    u32 nFacts;
+    u32 capFacts;
+    u64 folded;
+    IrDomTree* dt;
+
+    ConstraintPass new(IrContext* ctx)
+    {
+        return ConstraintPass {
+            .ctx = ctx,
+            .facts = null,
+            .nFacts = 0,
+            .capFacts = 0,
+            .folded = 0,
+            .dt = null
+        };
+    }
+
+    void deinit()
+    {
+        if (self.facts != null) dealloc<CeFact>(self.facts);
+    }
+
+    void pushFact(IrInst* cmp, u64 val)
+    {
+        if (self.nFacts >= self.capFacts)
+        {
+            u32 nc = self.capFacts ? self.capFacts * 2 : 16;
+            CeFact* nf = alloc<CeFact>((usize)nc);
+            for (u32 i = 0; i < self.nFacts; i++) nf[i] = self.facts[i];
+            if (self.facts != null) dealloc<CeFact>(self.facts);
+            self.facts = nf;
+            self.capFacts = nc;
+        }
+        self.facts[self.nFacts].cmp = cmp;
+        self.facts[self.nFacts].val = val;
+        self.nFacts++;
+    }
+
+    // predicate transforms on the 10 int icmp preds
+    bool predSwap(IrICmpPred p, IrICmpPred* out)
+    {
+        switch (p)
+        {
+            IrICmpPred::Eq => { *out = IrICmpPred::Eq; return true; },
+            IrICmpPred::Ne => { *out = IrICmpPred::Ne; return true; },
+            IrICmpPred::Slt => { *out = IrICmpPred::Sgt; return true; },
+            IrICmpPred::Sle => { *out = IrICmpPred::Sge; return true; },
+            IrICmpPred::Sgt => { *out = IrICmpPred::Slt; return true; },
+            IrICmpPred::Sge => { *out = IrICmpPred::Sle; return true; },
+            IrICmpPred::Ult => { *out = IrICmpPred::Ugt; return true; },
+            IrICmpPred::Ule => { *out = IrICmpPred::Uge; return true; },
+            IrICmpPred::Ugt => { *out = IrICmpPred::Ult; return true; },
+            IrICmpPred::Uge => { *out = IrICmpPred::Ule; return true; },
+            else => { return false; }
+        }
+    }
+
+    bool predInverse(IrICmpPred p, IrICmpPred* out)
+    {
+        switch (p)
+        {
+            IrICmpPred::Eq => { *out = IrICmpPred::Ne; return true; },
+            IrICmpPred::Ne => { *out = IrICmpPred::Eq; return true; },
+            IrICmpPred::Slt => { *out = IrICmpPred::Sge; return true; },
+            IrICmpPred::Sle => { *out = IrICmpPred::Sgt; return true; },
+            IrICmpPred::Sgt => { *out = IrICmpPred::Sle; return true; },
+            IrICmpPred::Sge => { *out = IrICmpPred::Slt; return true; },
+            IrICmpPred::Ult => { *out = IrICmpPred::Uge; return true; },
+            IrICmpPred::Ule => { *out = IrICmpPred::Ugt; return true; },
+            IrICmpPred::Ugt => { *out = IrICmpPred::Ule; return true; },
+            IrICmpPred::Uge => { *out = IrICmpPred::Ult; return true; },
+            else => { return false; }
+        }
+    }
+
+    // does fact cmp establish J's value? returns 0/1 via out, false if
+    // no fact applies.
+    bool factValue(IrInst* J, u64* out)
+    {
+        for (u32 i = 0; i < self.nFacts; i++)
+        {
+            IrInst* F = self.facts[i].cmp;
+            if (F == null || F->nops < 2 || J->nops < 2) continue;
+            IrValue* fx = F->ops[0];
+            IrValue* fy = F->ops[1];
+            IrValue* jx = J->ops[0];
+            IrValue* jy = J->ops[1];
+            u64 fv = self.facts[i].val;
+
+            // same orientation: J(x,y) vs fact P(x,y)
+            if (jx == fx && jy == fy)
+            {
+                if (J->icmpPred == F->icmpPred) { *out = fv; return true; }
+                IrICmpPred inv = J->icmpPred;
+                IrICmpPred want;
+                if (ConstraintPass::predInverse(F->icmpPred, &want) && inv == want)
+                { *out = fv ^ 1; return true; }
+                continue;
+            }
+            // swapped orientation: J(y,x) — compare swap(J.pred) vs fact
+            if (jx == fy && jy == fx)
+            {
+                IrICmpPred sp;
+                if (!ConstraintPass::predSwap(J->icmpPred, &sp)) continue;
+                if (sp == F->icmpPred) { *out = fv; return true; }
+                IrICmpPred want;
+                if (ConstraintPass::predInverse(F->icmpPred, &want) && sp == want)
+                { *out = fv ^ 1; return true; }
+            }
+        }
+        return false;
+    }
+
+    void processBlock(IrBlock* bb)
+    {
+        for (u32 ii = 0; ii < bb->ninsts; ii++)
+        {
+            IrInst* inst = bb->insts[ii];
+            if (inst == null) continue;
+            if (inst->opcode != IrOpcode::ICmp) continue;
+            if (inst->nops < 2 || inst->base.type == null) continue;
+            u64 v = 0;
+            if (!self.factValue(inst, &v)) continue;
+            IrValue* cv = self.ctx->constInt(self.ctx->tyInt(1), v);
+            if (cv == null) continue;
+            inst->base.replaceAllUses(cv);
+            inst->kill();
+            ii--;
+            self.folded++;
+        }
+    }
+
+    // fact contributed by edge cur -> child, or -1 if none
+    void edgeFact(IrBlock* cur, IrBlock* child, IrInst** cmpOut, u64* valOut)
+    {
+        *cmpOut = null;
+        if (child->npreds != 1 || child->preds == null || child->preds[0] != cur)
+            return;
+        if (cur->ninsts == 0) return;
+        IrInst* term = cur->insts[cur->ninsts - 1];
+        if (term == null || term->opcode != IrOpcode::CondBr) return;
+        if (term->nops < 3 || term->ops[0] == null) return;
+        IrValue* cond = term->ops[0];
+        if (cond->kind != IrValueKind::Inst) return;
+        IrInst* ci = (IrInst*)cond;
+        if (ci->opcode != IrOpcode::ICmp || ci->nops < 2) return;
+        // succs[0] = true target, succs[1] = false target
+        if (cur->nsuccs >= 2 && cur->succs[0] == child) { *cmpOut = ci; *valOut = 1; return; }
+        if (cur->nsuccs >= 2 && cur->succs[1] == child) { *cmpOut = ci; *valOut = 0; return; }
+    }
+
+    void walk(IrBlock* bb)
+    {
+        if (bb == null) return;
+        self.processBlock(bb);
+        u32 nchildren = irDomtreeChildCount(self.dt, bb);
+        for (u32 i = 0; i < nchildren; i++)
+        {
+            IrBlock* child = irDomtreeChild(self.dt, bb, i);
+            IrInst* fc = null;
+            u64 fv = 0;
+            self.edgeFact(bb, child, &fc, &fv);
+            u32 mark = self.nFacts;
+            if (fc != null) self.pushFact(fc, fv);
+            self.walk(child);
+            self.nFacts = mark;
+        }
+    }
+
+    bool run(IrFunc* func)
+    {
+        if (func == null || func->nblocks == 0) return false;
+        self.dt = irDomtreeNew(func);
+        if (self.dt == null) return false;
+        self.walk(func->blocks[0]);
+        irDomtreeFree(self.dt);
+        self.dt = null;
+        if (gVerbose) eprintln("constraint: {} fold(s)", self.folded);
+        return self.folded > 0;
+    }
+}
+
+pub bool muvmPassConstraint(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    ConstraintPass pass = ConstraintPass::new(ctx);
+    bool r = pass.run(func);
+    pass.deinit();
+    return r;
+}
