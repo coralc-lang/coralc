@@ -7,7 +7,7 @@
 # Function: @mkptr
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ leaf ]
-# Stack Frame: 96 bytes
+# Stack Frame: 288 bytes
 # ========================================================
     .text
 .globl mkptr
@@ -15,7 +15,7 @@
 mkptr:
     pushq %rbp
     movq %rsp, %rbp
-    subq $96, %rsp
+    subq $288, %rsp
 .Lmkptr_BB2:
     leaq -8(%rbp), %rax
     movq %rax, -16(%rbp)
@@ -30,7 +30,7 @@ mkptr:
 # Function: @main
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ ]
-# Stack Frame: 144 bytes
+# Stack Frame: 336 bytes
 #   arg[0] -> -8(%rbp)
 # ========================================================
     .text
@@ -39,7 +39,7 @@ mkptr:
 main:
     pushq %rbp
     movq %rsp, %rbp
-    subq $144, %rsp
+    subq $336, %rsp
     movq %rdi, -8(%rbp)
 .Lmain_BB7:
     leaq -16(%rbp), %rax

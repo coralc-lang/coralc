@@ -15,8 +15,7 @@ mkptr:                                  # @mkptr
 	subq	$16, %rsp
 # %bb.0:
 .LBB1_2:
-	leaq	-16(%rbp), %rdi
-	movq	%rdi, %rax
+	leaq	-16(%rbp), %rax
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp
@@ -50,14 +49,13 @@ main:                                   # @main
 	leaq	-32(%rbp), %r12
 	call	mkptr
 	movq	%rax, %rdi
-	cmpq	$0, %rbx
+	testq	%rbx, %rbx
 	jne	.LBB5_9
 	movq	%r12, %rsi
 	jmp	.LBB5_10
 # %bb.1:
 .LBB5_9:
 	movq	%rdi, %rsi
-	jmp	.LBB5_10
 # %bb.2:
 .LBB5_10:
 	movq	(%rsi), %rdi

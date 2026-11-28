@@ -19,7 +19,7 @@ g2:
 # Function: @main
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ leaf ]
-# Stack Frame: 96 bytes
+# Stack Frame: 288 bytes
 # ========================================================
     .text
 .globl main
@@ -27,7 +27,7 @@ g2:
 main:
     pushq %rbp
     movq %rsp, %rbp
-    subq $96, %rsp
+    subq $288, %rsp
 .Lmain_BB6:
     movabsq $7, %rax
     leaq g1(%rip), %rcx

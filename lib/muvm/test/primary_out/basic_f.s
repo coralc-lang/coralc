@@ -7,7 +7,7 @@
 # Function: @main
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ leaf ]
-# Stack Frame: 128 bytes
+# Stack Frame: 320 bytes
 # ========================================================
     .text
 .globl main
@@ -15,16 +15,16 @@
 main:
     pushq %rbp
     movq %rsp, %rbp
-    subq $128, %rsp
+    subq $320, %rsp
 .Lmain_BB2:
     leaq -8(%rbp), %rax
     movq %rax, -16(%rbp)
-    movq -16(%rbp), %rax
-    addq $1, %rax
-    movq %rax, -24(%rbp)
     movabsq $1, %rax
     movq -16(%rbp), %rcx
     movq %rax, (%rcx)
+    movq -16(%rbp), %rax
+    addq $1, %rax
+    movq %rax, -24(%rbp)
     movabsq $2, %rax
     movq -24(%rbp), %rcx
     movq %rax, (%rcx)

@@ -18,14 +18,13 @@ main:                                   # @main
 .LBB1_3:
 	leaq	-32(%rbp), %rdi
 	leaq	-64(%rbp), %rsi
-	cmpq	$0, %r8
+	testq	%r8, %r8
 	jne	.LBB1_5
 	movq	%rdi, %r8
 	jmp	.LBB1_6
 # %bb.1:
 .LBB1_5:
 	movq	%rsi, %r8
-	jmp	.LBB1_6
 # %bb.2:
 .LBB1_6:
 	leaq	2(%r8), %r8

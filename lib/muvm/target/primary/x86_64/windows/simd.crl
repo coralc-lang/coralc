@@ -1,0 +1,1632 @@
+#[[no_drop_all]]
+// simd.crl: SSE4.1-class packed-vector isel for x86_64 linux primary.
+//
+// Coverage model: the IR vectorizer (passes/simd_vec, slp_vec) emits
+// 128-bit vectors — i8x16 i16x8 i32x4 i64x2 f32x4 f64x2 — as Load/Store
+// of Vector type plus VecAdd/VecSub/VecMul/VecDiv, VecFAdd/FSub/FMul/
+// FDiv, VecMin/VecMax (unsigned int contract), VecBroadcast,
+// ShuffleVector, ExtractElement, InsertElement.
+//
+// Packed forms used (the "width cheats"):
+//   i8/i16/i32/i64 add/sub  -> paddb/w/d/q, psubb/w/d/q   (any lanes)
+//   i16 mul                 -> pmullw  (low 16 = wrap)
+//   i32 mul                 -> pmulld   (SSE4.1)
+//   i32 min/max             -> pminud/pmaxud (unsigned contract)
+//   i16 min/max             -> pminuw/pmaxuw (SSE4.1)
+//   i8  min/max             -> pminub/pmaxub (SSE2)
+//   f32 arith               -> addps/subps/mulps/divps/minps/maxps
+//   f64 arith               -> addpd/subpd/mulpd/divpd/minpd/maxpd
+//   broadcast i32/f32        -> movd + pshufd $0
+//   broadcast i64/f64        -> movq + punpcklqdq (unpcklpd for f64)
+//   broadcast i16/i8         -> gpr shift-replicate + punpcklqdq /
+//                               punpcklbw chain
+//   extract i32              -> pextrd (SSE4.1); i16 -> pextrw;
+//                             i8 -> pextrb (SSE4.1); i64 -> movq/pshufd
+//   insert i32/i16/i8        -> pinsrd/pinsrw/pinsrb
+//   shuffle i32x4/f32x4      -> pshufd when single-source
+//
+// Lane-wise fallback (scratch-memory path) for what has no packed
+// form: i64 mul/div/minmax, i8 mul, VecDiv, dynamic extract/insert
+// index, two-source shuffles, sub-128-bit vectors, vector constants.
+// Scratch lives in the alloca frame region (allocaSlotFor, 48B per
+// flagged inst — emitFuncAsm pre-reserves via simdScratchSlots).
+// xmm15 is the only scratch xmm (0-14 are allocatable); paths that
+// would need two simultaneous xmm temps route through gpr/scratch
+// instead of touching allocatable regs.
+
+import muvm::irtypes {
+    IrInst, IrValue, IrValueKind, IrType, IrTypeKind, IrArrayConst
+};
+import muvm::irOps { IrOpcode };
+import std::string { String };
+
+use muvm::target::primary::x86_64::windows::regs;
+use muvm::target::primary::x86_64::windows::windows { typeSizeBytes, typeIsSse };
+use muvm::target::primary::x86_64::windows::hostfeat { hostVecRegBytes, hostHasAvx, hostHasAvx2, hostHasAvx512, hostHasAvx512Bw };
+use muvm::target::primary::x86_64::windows::core {
+    EmitCtx, VReg, Shape, TyClass, tyClassOf,
+    isVRegOperand, vmapFind, loadToReg, storeToVReg,
+    loadToXmm, storeFromXmm, spillOff, allocaSlotFor,
+    emitByteReg, emitWordReg, emitXmmReg, emitRegExact,
+    regName, regForWidth, intSfx, regW, xmmDstPhys,
+    emitRipSymName, canonAddr
+};
+
+/* scratch slot must hold three max-width vectors for the lane-wise
+ * fallbacks (a, b, result) */
+/* 3 x 64B: lane-wise fallback stages src/dst/scratch vectors */
+pub const u32 SIMD_SCRATCH = 192;
+
+/* ================= vector type helpers ================= */
+
+pub IrType* simdVecTy(IrInst* inst)
+{
+    if (inst->base.type != null && inst->base.type->kind == IrTypeKind::Vector)
+        return inst->base.type;
+    if (inst->nops > 0 && inst->ops[0] != null && inst->ops[0]->type != null &&
+        inst->ops[0]->type->kind == IrTypeKind::Vector)
+        return inst->ops[0]->type;
+    return null;
+}
+
+pub u32 simdElemW(IrType* vt)
+{
+    return vt->elem != null ? vt->elem->width : 64;
+}
+
+pub u32 simdLanes(IrType* vt)
+{
+    return vt->count > 0 ? vt->count : 1;
+}
+
+pub u32 simdLaneBytes(IrType* vt)
+{
+    IrType* e = vt->elem;
+    u32 s = e != null ? typeSizeBytes(e) : 8;
+    return s != 0 ? s : 1;
+}
+
+pub u32 simdVecBytes(IrType* vt)
+{
+    return typeSizeBytes(vt);
+}
+
+pub bool simdVecFloat(IrType* vt)
+{
+    return vt->elem != null && vt->elem->kind == IrTypeKind::Float;
+}
+
+pub bool simdVecInt(IrType* vt)
+{
+    return vt->elem != null && vt->elem->kind == IrTypeKind::Int;
+}
+
+/* packed xmm path requires the whole vector to fit one xmm */
+pub bool simdPacked(IrType* vt)
+{
+    return vt != null && simdVecBytes(vt) <= 16;
+}
+
+/* vector register name at data width: ymm/zmm share the xmm phys
+ * numbering under VEX/EVEX, so only the prefix differs. */
+void emitVecRegN(EmitCtx* c, u8 r, u32 nbytes)
+{
+    if (nbytes > 32) { c->emit("%zmm"); c->emitU64((u64)r); return; }
+    if (nbytes > 16) { c->emit("%ymm"); c->emitU64((u64)r); return; }
+    emitXmmReg(c, r);
+}
+
+/* may this host execute `vt` at its natural width? 256-bit integer
+ * ops need AVX2, 256-bit fp ops need AVX; 512-bit zmm needs AVX512F,
+ * and sub-dword lanes additionally need AVX512BW (not all AVX512
+ * parts have it — e.g. Skylake-X). zmm phys regs are limited to
+ * xmm0-15 (EVEX-encodable); regs 16-31 are not allocated. */
+bool simdWideOK(IrType* vt)
+{
+    u32 nb = vt != null ? simdVecBytes(vt) : 0;
+    if (nb <= 16) return true;
+    if (nb > 64) return false;
+    if (nb <= 32)
+    {
+        if (simdVecFloat(vt)) return hostHasAvx();
+        return hostHasAvx2();
+    }
+    if (!hostHasAvx512()) return false;
+    if (!simdVecFloat(vt) && simdElemW(vt) <= 16 && !hostHasAvx512Bw())
+        return false;
+    return true;
+}
+
+/* emit the loud unsupported-width marker and bail */
+void simdWideGuard(EmitCtx* c, IrType* vt)
+{
+    c->emit("\t# isel: vector width "); c->emitU64((u64)simdVecBytes(vt));
+    c->emit("B unsupported (host vec reg "); c->emitU64((u64)hostVecRegBytes());
+    c->emit("B)\n");
+}
+
+/* unaligned mem<->vec move mnemonic at data width: EVEX needs the
+ * explicit -dqu64 form for zmm (bare vmovdqu is ymm-only). */
+void emitVecMovMem(EmitCtx* c, u32 nbytes)
+{
+    if (nbytes > 32) c->emit("\tvmovdqu64 ");
+    else if (nbytes > 16) c->emit("\tvmovdqu ");
+    else c->emit("\tmovups ");
+}
+
+/* aligned reg->reg vec move at data width */
+void emitVecMovRR(EmitCtx* c, u32 nbytes)
+{
+    if (nbytes > 32) c->emit("\tvmovdqa64 ");
+    else if (nbytes > 16) c->emit("\tvmovdqa ");
+    else c->emit("\tmovaps ");
+}
+
+/* reg -> -off(%rbp) vector store at data width (unaligned: spill
+ * slots and scratch are only 8B-aligned) */
+void simdStoreRegMem(EmitCtx* c, u8 r, i32 off, u32 nbytes)
+{
+    emitVecMovMem(c, nbytes); emitVecRegN(c, r, nbytes); c->emit(", -");
+    c->emitI64((i64)off); c->emit("(%rbp)\n");
+}
+
+/* -off(%rbp) -> reg vector load at data width */
+void simdLoadMemReg(EmitCtx* c, i32 off, u8 r, u32 nbytes)
+{
+    emitVecMovMem(c, nbytes); c->emit("-"); c->emitI64((i64)off);
+    c->emit("(%rbp), "); emitVecRegN(c, r, nbytes); c->emitLine("");
+}
+
+/* reg -> reg vector move at data width */
+void simdMoveRegReg(EmitCtx* c, u8 src, u8 dst, u32 nbytes)
+{
+    emitVecMovRR(c, nbytes); emitVecRegN(c, src, nbytes); c->emit(", ");
+    emitVecRegN(c, dst, nbytes); c->emitLine("");
+}
+
+pub bool simdIsConstVec(IrValue* v)
+{
+    return v != null && (v->kind == IrValueKind::ConstArray ||
+                         v->kind == IrValueKind::StructConst);
+}
+
+/* is `v` a vreg currently sitting in a phys xmm? */
+bool simdHasPhysXmm(EmitCtx* c, IrValue* v)
+{
+    if (!isVRegOperand(v)) return false;
+    i32 vid = vmapFind(&c->vmap, v);
+    return vid >= 0 && c->vregs[(usize)vid].klass == 1 &&
+           c->vregs[(usize)vid].phys >= 0;
+}
+
+/* does vreg vid have a phys xmm home? */
+bool simdVidHasXmm(EmitCtx* c, u32 vid)
+{
+    return c->vregs[vid].klass == 1 && c->vregs[vid].phys >= 0;
+}
+
+/* ================= vector load/store ================= */
+
+/* vector value -> xmm/ymm phys `dst`, `nbytes` wide. ymm/zmm defs
+ * are always full-width VEX ops, so no vzeroupper bookkeeping is
+ * needed for correctness. */
+pub void simdLoadVecW(EmitCtx* c, IrValue* v, u8 dst, u32 nbytes)
+{
+    bool wide = nbytes > 16;
+    if (v == null)
+    {
+        if (wide)
+        {
+            /* VEX is 3-operand: vpxor src2, src1, dst */
+            c->emit("\tvpxor "); emitVecRegN(c, dst, nbytes); c->emit(", ");
+            emitVecRegN(c, dst, nbytes); c->emit(", ");
+            emitVecRegN(c, dst, nbytes); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\txorps "); emitXmmReg(c, dst); c->emit(", ");
+            emitXmmReg(c, dst); c->emitLine("");
+        }
+        return;
+    }
+    if (isVRegOperand(v))
+    {
+        i32 vid = vmapFind(&c->vmap, v);
+        if (vid >= 0)
+        {
+            VReg* r = &c->vregs[(usize)vid];
+            if (r->klass == 1)
+            {
+                if (r->phys >= 0)
+                {
+                    if ((u8)r->phys != dst)
+                        simdMoveRegReg(c, (u8)r->phys, dst, nbytes);
+                }
+                else if (r->slot >= 0)
+                    simdLoadMemReg(c, spillOff(c, r->slot), dst, nbytes);
+                else c->emit("\t# isel: simd vreg has no home\n");
+            }
+            else
+            {
+                /* gpr-held vector (bitcast oddity): low qword via movq,
+                 * upper zeroed — wide vectors should never land here */
+                i32 p = (i32)r->phys;
+                u8 g = p >= 0 ? (u8)p : regs::SCRATCH_A;
+                if (p < 0) loadToReg(c, v, g, 64);
+                if (wide) c->emit("\tvmovq ");
+                else c->emit("\tmovq ");
+                c->emit(regName(g)); c->emit(", ");
+                emitVecRegN(c, dst, nbytes); c->emitLine("");
+            }
+            return;
+        }
+    }
+    if (v->kind == IrValueKind::Global || v->kind == IrValueKind::Func)
+    {
+        emitVecMovMem(c, nbytes);
+        emitRipSymName(c, v); c->emit("(%rip), ");
+        emitVecRegN(c, dst, nbytes); c->emitLine("");
+        return;
+    }
+    if (v->kind == IrValueKind::ConstInt || v->kind == IrValueKind::ConstFloat)
+    {
+        /* raw bit pattern in low qword, zero upper — VEX vmovq also
+         * clears the ymm upper half, giving a clean 32B splat of
+         * zeros above the low qword. */
+        c->emit("\tmovq $"); c->emitU64(v->valData); c->emit(", %r10\n");
+        if (wide) c->emit("\tvmovq %r10, ");
+        else c->emit("\tmovq %r10, ");
+        emitVecRegN(c, dst, nbytes); c->emitLine("");
+        return;
+    }
+    if (simdIsConstVec(v))
+    {
+        /* materialize element constants into scratch, then vector
+         * load. Keyed by the const value itself (unique pointer). */
+        i32 off = allocaSlotFor(c, v, SIMD_SCRATCH);
+        simdConstToMem(c, v, off, nbytes);
+        simdLoadMemReg(c, off, dst, nbytes);
+        return;
+    }
+    c->emit("\t# isel: simd operand kind unsupported\n");
+}
+
+/* width derived from the operand's own type (16B when untyped) */
+pub void simdLoadVec(EmitCtx* c, IrValue* v, u8 dst)
+{
+    u32 nb = 16;
+    if (v != null && v->type != null && v->type->kind == IrTypeKind::Vector)
+        nb = simdVecBytes(v->type);
+    simdLoadVecW(c, v, dst, nb);
+}
+
+/* xmm/ymm phys `src` -> vreg home at `nbytes` width */
+pub void simdStoreVecW(EmitCtx* c, u32 vid, u8 src, u32 nbytes)
+{
+    VReg* r = &c->vregs[vid];
+    if (r->klass == 1)
+    {
+        if (r->phys >= 0)
+        {
+            if ((u8)r->phys != src)
+                simdMoveRegReg(c, src, (u8)r->phys, nbytes);
+        }
+        else if (r->slot >= 0)
+            simdStoreRegMem(c, src, spillOff(c, r->slot), nbytes);
+        else c->emit("\t# isel: simd store nowhere to go\n");
+        return;
+    }
+    /* non-xmm home: write qword chunks via gpr roundtrip — 16B only */
+    if (nbytes > 16) { c->emit("\t# isel: simd store non-xmm home wide\n"); return; }
+    if (r->slot >= 0)
+    {
+        c->emit("\tmovq "); emitXmmReg(c, src); c->emit(", -");
+        c->emitI64((i64)spillOff(c, r->slot)); c->emit("(%rbp)\n");
+        c->emit("\tpshufd $0x4E, "); emitXmmReg(c, src); c->emit(", %xmm15\n");
+        c->emit("\tmovq %xmm15, -"); c->emitI64((i64)spillOff(c, r->slot) - 8);
+        c->emit("(%rbp)\n");
+        return;
+    }
+    c->emit("\t# isel: simd store unsupported home\n");
+}
+
+/* width derived from the destination vreg's type */
+pub void simdStoreVec(EmitCtx* c, u32 vid, u8 src)
+{
+    u32 nb = 16;
+    IrType* t = c->vregs[vid].type;
+    if (t != null && t->kind == IrTypeKind::Vector) nb = simdVecBytes(t);
+    simdStoreVecW(c, vid, src, nb);
+}
+
+/* vector value -> scratch memory at -off(%rbp). Always copies.
+ * Width comes from the value's own vector type; staging through
+ * XMM15 keeps every operand kind (vreg phys/slot, global, const
+ * vector) on one correct path — the old per-kind mem-to-mem moves
+ * were not encodable anyway. */
+pub void simdVecToScratch(EmitCtx* c, IrValue* v, i32 off)
+{
+    u32 nb = 16;
+    if (v != null && v->type != null && v->type->kind == IrTypeKind::Vector)
+        nb = simdVecBytes(v->type);
+    if (nb > 16 && !simdWideOK(v->type))
+    { simdWideGuard(c, v->type); return; }
+    simdLoadVecW(c, v, regs::XMM15, nb);
+    simdStoreRegMem(c, regs::XMM15, off, nb);
+}
+
+/* build a ConstArray vector's bytes at -off(%rbp); tail zeroed up to
+ * `total` bytes (16 or 32) */
+void simdConstToMem(EmitCtx* c, IrValue* v, i32 off, u32 total)
+{
+    IrType* vt = v->type;
+    if (vt == null || vt->kind != IrTypeKind::Vector)
+    { c->emit("\t# isel: simd const bad type\n"); return; }
+    IrArrayConst* ac = v->kind == IrValueKind::ConstArray ? (IrArrayConst*)v : null;
+    if (ac == null || ac->elems == null)
+    { c->emit("\t# isel: simd const unsupported\n"); return; }
+    u32 ew = simdElemW(vt);
+    u32 lb = simdLaneBytes(vt);
+    u32 n = ac->nelems < simdLanes(vt) ? ac->nelems : simdLanes(vt);
+    for (u32 i = 0; i < n; i++)
+    {
+        IrValue* e = ac->elems[i];
+        if (e == null) continue;
+        u64 bits = e->valData;
+        /* lanes grow up from the base: lane i sits at magnitude
+         * off - i*lb (address rbp-off+i*lb), not off + i*lb */
+        i32 moff = off - (i32)(i * lb);
+        if (ew <= 8)
+        {
+            c->emit("\tmovb $"); c->emitU64(bits & 0xFFu); c->emit(", -");
+            c->emitI64((i64)moff); c->emit("(%rbp)\n");
+        }
+        else if (ew <= 16)
+        {
+            c->emit("\tmovw $"); c->emitU64(bits & 0xFFFFu); c->emit(", -");
+            c->emitI64((i64)moff); c->emit("(%rbp)\n");
+        }
+        else if (ew <= 32)
+        {
+            c->emit("\tmovl $"); c->emitU64(bits & 0xFFFFFFFFu); c->emit(", -");
+            c->emitI64((i64)moff); c->emit("(%rbp)\n");
+        }
+        else
+        {
+            c->emit("\tmovq $"); c->emitU64(bits); c->emit(", %r10\n");
+            c->emit("\tmovq %r10, -"); c->emitI64((i64)moff); c->emit("(%rbp)\n");
+        }
+    }
+    /* zero remaining qwords of the slot so upper lanes are defined —
+     * same ascending-lane convention: magnitude off - o */
+    u32 covered = n * lb;
+    for (u32 o = covered; o + 8 <= total; o += 8)
+    {
+        if (o < covered) continue;
+        c->emit("\tmovq $0, %r10\n\tmovq %r10, -");
+        c->emitI64((i64)(off - (i32)o)); c->emit("(%rbp)\n");
+    }
+    if (covered < total && (covered % 8) != 0)
+    {
+        /* partial qword tail: zero the rest via byte stores is overkill;
+         * the slot was not pre-zeroed — clear remaining bytes <8 */
+        u32 o = covered;
+        while (o < total)
+        {
+            if (o + 8 <= total) break;
+            c->emit("\tmovb $0, -"); c->emitI64((i64)(off - (i32)o));
+            c->emit("(%rbp)\n");
+            o++;
+        }
+    }
+}
+
+/* dst vreg's xmm home or XMM15 staging */
+pub u8 simdDstXmm(EmitCtx* c, u32 vid)
+{
+    i32 dp = xmmDstPhys(c, vid);
+    return dp >= 0 ? (u8)dp : regs::XMM15;
+}
+
+/* source xmm for a vector operand: phys reg if available, else load
+ * into `stage` (caller picks a free xmm — XMM15 unless dst owns it) */
+u8 simdSrcXmm(EmitCtx* c, IrValue* v, u8 stage)
+{
+    if (simdHasPhysXmm(c, v))
+    {
+        i32 vid = vmapFind(&c->vmap, v);
+        return (u8)c->vregs[(usize)vid].phys;
+    }
+    simdLoadVec(c, v, stage);
+    return stage;
+}
+
+/* ================= packed binops ================= */
+
+/* shared 2-operand packed emitter: dst = a <pop><sfx> b. Wide
+ * vectors take the VEX form (`v`-prefixed mnemonic, ymm regs); the
+ * memory-source operand form is skipped for them because VEX.256
+ * arithmetic mem operands require 32B alignment our spill slots do
+ * not guarantee — b always goes through a register instead. */
+/* packed binop reg-reg line: SSE takes the destructive 2-operand
+ * form `op src, dst`; VEX requires three operands and AT&T order is
+ * `vop src2, src1, dst`, so dst = dst OP src becomes
+ * `vop %src, %dst, %dst`. */
+void emitPackedRR(EmitCtx* c, str pre, str pop, str sfx,
+                  u8 srcB, u8 dstX, u32 nb)
+{
+    c->emit("\t"); c->emit(pre); c->emit(pop); c->emit(sfx); c->emit(" ");
+    emitVecRegN(c, srcB, nb); c->emit(", ");
+    emitVecRegN(c, dstX, nb);
+    if (nb > 16) { c->emit(", "); emitVecRegN(c, dstX, nb); }
+    c->emitLine("");
+}
+
+void simdPackedBin(EmitCtx* c, IrInst* inst, str pop, str sfx)
+{
+    IrType* vt = simdVecTy(inst);
+    u32 nb = vt != null ? simdVecBytes(vt) : 16;
+    bool wide = nb > 16;
+    if (wide && !simdWideOK(vt)) { simdWideGuard(c, vt); return; }
+    str pre = wide ? "v" : "";
+    u32 dvid = c->vregFor(&inst->base);
+    u8 useX = simdDstXmm(c, dvid);
+    IrValue* a = inst->nops > 0 ? inst->ops[0] : null;
+    IrValue* b = inst->nops > 1 ? inst->ops[1] : null;
+
+    simdLoadVecW(c, a, useX, nb);
+    i32 bvid = isVRegOperand(b) ? vmapFind(&c->vmap, b) : -1;
+    bool done = false;
+    if (bvid >= 0)
+    {
+        VReg* br = &c->vregs[(usize)bvid];
+        if (br->klass == 1 && br->phys >= 0)
+        {
+            if ((u8)br->phys != useX)
+            {
+                emitPackedRR(c, pre, pop, sfx, (u8)br->phys, useX, nb);
+            }
+            done = true;
+        }
+        else if (!wide && br->klass == 1 && br->slot >= 0)
+        {
+            c->emit("\t"); c->emit(pre); c->emit(pop); c->emit(sfx); c->emit(" -");
+            c->emitI64((i64)spillOff(c, br->slot)); c->emit("(%rbp), ");
+            emitVecRegN(c, useX, nb); c->emitLine("");
+            done = true;
+        }
+    }
+    if (!done)
+    {
+        /* stage b in XMM15 unless useX owns it — then reuse useX is
+         * impossible (b != a); spill dst? b goes to XMM15 only when
+         * useX != XMM15; otherwise b's own phys or a second path:
+         * if useX == XMM15 and b has no phys, load b FIRST into
+         * XMM15? can't — a is there. Fall back: load b into the
+         * dst's spill slot is wrong; use gpr scratch? Simplest:
+         * when useX==XMM15 && b lacks phys xmm, emit op via mem
+         * form is impossible for const/global — materialize b
+         * into XMM15 BEFORE loading a. Reorder handled by caller
+         * contract: we pre-load b here when needed. */
+        if (useX == regs::XMM15 && !simdHasPhysXmm(c, b))
+        {
+            /* a already in XMM15 — move a aside is impossible; instead
+             * reload a after b: load b->XMM15 would clobber a.
+             * Use dst spill slot as temp: store a, load b, op, reload.
+             * Only when dst spilled (useX==XMM15 means phys<0). */
+            VReg* dr = &c->vregs[dvid];
+            if (dr->slot >= 0)
+            {
+                simdStoreRegMem(c, useX, spillOff(c, dr->slot), nb);
+                simdLoadVecW(c, b, regs::XMM15, nb);
+                simdLoadMemReg(c, spillOff(c, dr->slot), useX, nb);
+                emitPackedRR(c, pre, pop, sfx, regs::XMM15, useX, nb);
+                done = true;
+            }
+        }
+        if (!done)
+        {
+            simdLoadVecW(c, b, regs::XMM15, nb);
+            emitPackedRR(c, pre, pop, sfx, regs::XMM15, useX, nb);
+        }
+    }
+    simdStoreVecW(c, dvid, useX, nb);
+}
+
+pub void simdBinOp(EmitCtx* c, IrInst* inst, str pop)
+{
+    IrType* vt = simdVecTy(inst);
+    u32 ew = simdElemW(vt);
+    str sfx = ew <= 8 ? "b" : ew <= 16 ? "w" : ew <= 32 ? "d" : "q";
+    simdPackedBin(c, inst, pop, sfx);
+}
+
+pub void simdFloatBin(EmitCtx* c, IrInst* inst, str pop)
+{
+    IrType* vt = simdVecTy(inst);
+    str sfx = simdElemW(vt) <= 32 ? "ps" : "pd";
+    simdPackedBin(c, inst, pop, sfx);
+}
+
+/* unsigned integer min/max lane-wise (VecMin/VecMax contract) */
+pub void simdMinMax(EmitCtx* c, IrInst* inst, bool isMin)
+{
+    IrType* vt = simdVecTy(inst);
+    if (simdVecFloat(vt))
+    {
+        simdFloatBin(c, inst, isMin ? "min" : "max");
+        return;
+    }
+    u32 ew = simdElemW(vt);
+    if (ew > 32)
+    {
+        /* no packed qword min/max — lane-wise unsigned compare */
+        simdSlowBin(c, inst);
+        return;
+    }
+    str sfx = ew <= 8 ? "ub" : ew <= 16 ? "uw" : "ud";
+    simdPackedBin(c, inst, isMin ? "pmin" : "pmax", sfx);
+}
+
+/* ================= lane-wise fallback ================= */
+
+/* load lane bits at -memOff(%rbp) into gpr; ew = elem width bits */
+void simdLaneLoad(EmitCtx* c, i32 memOff, u32 ew, u8 gpr, bool signExt)
+{
+    c->emit("\t");
+    if (ew <= 8) c->emit(signExt ? "movsbq " : "movzbl ");
+    else if (ew <= 16) c->emit(signExt ? "movswq " : "movzwl ");
+    else if (ew <= 32) c->emit(signExt ? "movslq " : "movl ");
+    else c->emit("movq ");
+    c->emit("-"); c->emitI64((i64)memOff); c->emit("(%rbp), ");
+    c->emit(regForWidth(gpr, ew <= 32 ? 32 : 64)); c->emitLine("");
+}
+
+void simdLaneStore(EmitCtx* c, i32 memOff, u32 ew, u8 gpr)
+{
+    c->emit("\t");
+    if (ew <= 8) { c->emit("movb "); emitByteReg(c, gpr); }
+    else if (ew <= 16) { c->emit("movw "); emitWordReg(c, gpr); }
+    else if (ew <= 32) { c->emit("movl "); c->emit(regForWidth(gpr, 32)); }
+    else { c->emit("movq "); c->emit(regName(gpr)); }
+    c->emit(", -"); c->emitI64((i64)memOff); c->emit("(%rbp)\n");
+}
+
+/* lane-wise integer binop for ops with no packed form:
+ * VecMul i8/i64, VecDiv (signed), VecMin/VecMax i64 (unsigned). */
+pub void simdSlowBin(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = simdVecTy(inst);
+    u32 ew = simdElemW(vt);
+    u32 lb = simdLaneBytes(vt);
+    u32 n = simdLanes(vt);
+    bool isDiv = inst->opcode == IrOpcode::VecDiv;
+    bool isMin = inst->opcode == IrOpcode::VecMin;
+    bool isMinMax = isMin || inst->opcode == IrOpcode::VecMax;
+    bool isMul = inst->opcode == IrOpcode::VecMul;
+
+    u32 nb = simdVecBytes(vt);
+    if (nb > 64 || (nb > 16 && !simdWideOK(vt)))
+    { simdWideGuard(c, vt); return; }
+    /* one slot packs a, b, result ascending from rbp-S toward rbp —
+     * each subsequent base is a SMALLER magnitude (higher address) */
+    i32 S = allocaSlotFor(c, &inst->base, SIMD_SCRATCH);
+    i32 bBase = S - (i32)nb;
+    i32 dBase = S - 2 * (i32)nb;
+    simdVecToScratch(c, inst->ops[0], S);
+    simdVecToScratch(c, inst->nops > 1 ? inst->ops[1] : null, bBase);
+
+    /* scratch vectors live at rbp-base with lanes growing UP toward
+     * rbp, so lane i's displacement magnitude is base - i*lb (not
+     * base + i*lb — that reads below the vector into the next slot) */
+    for (u32 lane = 0; lane < n; lane++)
+    {
+        i32 ao = S - (i32)(lane * lb);
+        i32 bo = bBase - (i32)(lane * lb);
+        i32 dOff = dBase - (i32)(lane * lb);
+        if (isDiv)
+        {
+            /* signed: sign-extend to 64, cqo, idiv — matches fast's
+             * documented INT_MIN/-1 wrap (no trap in 64-bit) */
+            simdLaneLoad(c, ao, ew, regs::RAX, true);
+            simdLaneLoad(c, bo, ew, regs::SCRATCH_B, true);
+            c->emitLine("\tcqo");
+            c->emit("\tidivq "); c->emit(regName(regs::SCRATCH_B)); c->emitLine("");
+            simdLaneStore(c, dOff, ew, regs::RAX);
+        }
+        else if (isMul)
+        {
+            simdLaneLoad(c, ao, ew, regs::SCRATCH_A, false);
+            simdLaneLoad(c, bo, ew, regs::SCRATCH_B, false);
+            c->emit("\timulq "); c->emit(regName(regs::SCRATCH_B)); c->emit(", ");
+            c->emit(regName(regs::SCRATCH_A)); c->emitLine("");
+            simdLaneStore(c, dOff, ew, regs::SCRATCH_A);
+        }
+        else /* unsigned min/max */
+        {
+            simdLaneLoad(c, ao, ew, regs::SCRATCH_A, false);
+            simdLaneLoad(c, bo, ew, regs::SCRATCH_B, false);
+            c->emit("\tcmpq "); c->emit(regName(regs::SCRATCH_B)); c->emit(", ");
+            c->emit(regName(regs::SCRATCH_A)); c->emitLine("");
+            c->emit(isMin ? "\tcmova " : "\tcmovb ");
+            c->emit(regName(regs::SCRATCH_B)); c->emit(", ");
+            c->emit(regName(regs::SCRATCH_A)); c->emitLine("");
+            simdLaneStore(c, dOff, ew, regs::SCRATCH_A);
+        }
+    }
+    u32 dvid = c->vregFor(&inst->base);
+    u8 useX = simdDstXmm(c, dvid);
+    simdLoadMemReg(c, dBase, useX, nb);
+    simdStoreVec(c, dvid, useX);
+}
+
+/* ================= broadcast ================= */
+
+pub void simdBroadcast(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = simdVecTy(inst);
+    if (vt == null) { c->emit("\t# isel: simd broadcast bad type\n"); return; }
+    u32 nb = simdVecBytes(vt);
+    if (nb > 16 && !simdWideOK(vt)) { simdWideGuard(c, vt); return; }
+    u32 ew = simdElemW(vt);
+    u32 dvid = c->vregFor(&inst->base);
+    u8 useX = simdDstXmm(c, dvid);
+    IrValue* s = inst->nops > 0 ? inst->ops[0] : null;
+
+    if (simdVecFloat(vt))
+    {
+        u32 sw = vt->elem != null ? vt->elem->width : 64;
+        loadToXmm(c, s, useX, sw);
+        if (ew <= 32)
+        {
+            c->emit("\tpshufd $0, "); emitXmmReg(c, useX); c->emit(", ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tpunpcklpd "); emitXmmReg(c, useX); c->emit(", ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        if (nb > 16)
+        {
+            /* vbroadcasti128 has no reg form — duplicate the 128-bit
+             * pattern into both halves via vinserti128 (imm=1 keeps
+             * src1's low half, inserts src2 into the high half) */
+            c->emit("\tvinserti128 $1, "); emitXmmReg(c, useX); c->emit(", ");
+            emitVecRegN(c, useX, nb); c->emit(", ");
+            emitVecRegN(c, useX, nb); c->emitLine("");
+        }
+        simdStoreVec(c, dvid, useX);
+        return;
+    }
+    if (!simdVecInt(vt)) { c->emit("\t# isel: simd broadcast bad elem\n"); return; }
+
+    /* integer: replicate the scalar bit pattern through gpr r10 */
+    loadToReg(c, s, regs::SCRATCH_A, ew);
+    if (ew <= 8)
+    {
+        /* movq puts byte in dword0; 3x punpcklbw duplicates to 8 in
+         * the low qword, punpcklqdq mirrors to 16 */
+        c->emit("\tmovzbl "); emitByteReg(c, regs::SCRATCH_A); c->emit(", ");
+        c->emit(regForWidth(regs::SCRATCH_A, 32)); c->emitLine("");
+        c->emit("\tmovq "); c->emit(regName(regs::SCRATCH_A)); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+        for (u32 i = 0; i < 3; i++)
+        {
+            c->emit("\tpunpcklbw "); emitXmmReg(c, useX); c->emit(", ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        c->emit("\tpunpcklqdq "); emitXmmReg(c, useX); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+    }
+    else if (ew <= 16)
+    {
+        /* r10 = word; r11 = r10<<16; r10 |= r11 (2 words);
+         * r11 = r10<<32; r10 |= r11 (4 words in low qword);
+         * movq + punpcklqdq -> 8 words */
+        c->emit("\tmovzwl "); emitWordReg(c, regs::SCRATCH_A); c->emit(", ");
+        c->emit(regForWidth(regs::SCRATCH_A, 32)); c->emitLine("");
+        c->emit("\tmovq "); c->emit(regName(regs::SCRATCH_A)); c->emit(", %r11\n");
+        c->emit("\tshlq $16, %r11\n\torq %r11, ");
+        c->emit(regName(regs::SCRATCH_A)); c->emitLine("");
+        c->emit("\tmovq "); c->emit(regName(regs::SCRATCH_A)); c->emit(", %r11\n");
+        c->emit("\tshlq $32, %r11\n\torq %r11, ");
+        c->emit(regName(regs::SCRATCH_A)); c->emitLine("");
+        c->emit("\tmovq "); c->emit(regName(regs::SCRATCH_A)); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+        c->emit("\tpunpcklqdq "); emitXmmReg(c, useX); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+    }
+    else if (ew <= 32)
+    {
+        c->emit("\tmovd "); c->emit(regForWidth(regs::SCRATCH_A, 32));
+        c->emit(", "); emitXmmReg(c, useX); c->emitLine("");
+        c->emit("\tpshufd $0, "); emitXmmReg(c, useX); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+    }
+    else
+    {
+        c->emit("\tmovq "); c->emit(regName(regs::SCRATCH_A)); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+        c->emit("\tpunpcklqdq "); emitXmmReg(c, useX); c->emit(", ");
+        emitXmmReg(c, useX); c->emitLine("");
+    }
+    if (nb > 16)
+    {
+        c->emit("\tvinserti128 $1, "); emitXmmReg(c, useX); c->emit(", ");
+        emitVecRegN(c, useX, nb); c->emit(", ");
+        emitVecRegN(c, useX, nb); c->emitLine("");
+    }
+    simdStoreVec(c, dvid, useX);
+}
+
+/* ================= extract / insert ================= */
+
+/* int lane -> gpr dst for const index; src xmm already chosen */
+void simdExtractIntLane(EmitCtx* c, u8 srcX, u32 lane, u32 ew,
+                        u32 dvid, bool spilled)
+{
+    u8 g = spilled ? regs::SCRATCH_A : (u8)c->vregs[dvid].phys;
+    if (ew <= 8)
+    {
+        c->emit("\tpextrb $"); c->emitU64((u64)lane); c->emit(", ");
+        emitXmmReg(c, srcX); c->emit(", ");
+        c->emit(regForWidth(g, 32)); c->emitLine("");
+    }
+    else if (ew <= 16)
+    {
+        c->emit("\tpextrw $"); c->emitU64((u64)lane); c->emit(", ");
+        emitXmmReg(c, srcX); c->emit(", ");
+        c->emit(regForWidth(g, 32)); c->emitLine("");
+    }
+    else if (ew <= 32)
+    {
+        c->emit("\tpextrd $"); c->emitU64((u64)lane); c->emit(", ");
+        emitXmmReg(c, srcX); c->emit(", ");
+        c->emit(regForWidth(g, 32)); c->emitLine("");
+    }
+    else
+    {
+        if (lane == 0)
+        {
+            c->emit("\tmovq "); emitXmmReg(c, srcX); c->emit(", ");
+            c->emit(regName(g)); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tpshufd $0x4E, "); emitXmmReg(c, srcX); c->emit(", %xmm15\n");
+            c->emit("\tmovq %xmm15, "); c->emit(regName(g)); c->emitLine("");
+        }
+    }
+    if (spilled) storeToVReg(c, dvid, g, ew);
+}
+
+/* float lane -> xmm scalar via gpr roundtrip when src/dst xmm homes
+ * collide on XMM15; direct shufps-family otherwise. `srcX` is the
+ * xmm holding the 128-bit half that contains `lane`. */
+void simdExtractFloatLane(EmitCtx* c, u8 srcX, u32 lane, u32 ew,
+                          u32 dvid, u8 useX)
+{
+    if (srcX != useX || useX != regs::XMM15)
+    {
+        /* distinct xmm regs available */
+        if (ew <= 32)
+        {
+            u32 imm = lane | (lane << 2) | (lane << 4) | (lane << 6);
+            c->emit("\tpshufd $"); c->emitU64((u64)imm); c->emit(", ");
+            emitXmmReg(c, srcX); c->emit(", "); emitXmmReg(c, useX);
+            c->emitLine("");
+        }
+        else if (lane == 0)
+        {
+            if (srcX != useX)
+            {
+                c->emit("\tmovaps "); emitXmmReg(c, srcX); c->emit(", ");
+                emitXmmReg(c, useX); c->emitLine("");
+            }
+        }
+        else
+        {
+            c->emit("\tpshufd $0x4E, "); emitXmmReg(c, srcX); c->emit(", ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        storeFromXmm(c, dvid, useX, ew);
+        return;
+    }
+    /* srcX == useX == XMM15: gpr roundtrip, sequential reuse is safe */
+    if (ew <= 32)
+    {
+        u32 imm = lane | (lane << 2) | (lane << 4) | (lane << 6);
+        c->emit("\tpshufd $"); c->emitU64((u64)imm); c->emit(", ");
+        emitXmmReg(c, srcX); c->emit(", "); emitXmmReg(c, srcX); c->emitLine("");
+        c->emit("\tmovd "); emitXmmReg(c, srcX); c->emit(", %r10d\n");
+        c->emit("\tmovd %r10d, "); emitXmmReg(c, srcX); c->emitLine("");
+    }
+    else
+    {
+        /* f64: lane1 needs a qword swap first (in place is fine —
+         * the src staging reg is dead after this inst) */
+        if (lane != 0)
+        {
+            c->emit("\tpshufd $0x4E, "); emitXmmReg(c, srcX); c->emit(", ");
+            emitXmmReg(c, srcX); c->emitLine("");
+        }
+        c->emit("\tmovq "); emitXmmReg(c, srcX); c->emit(", %r10\n");
+        c->emit("\tmovq %r10, "); emitXmmReg(c, srcX); c->emitLine("");
+    }
+    storeFromXmm(c, dvid, srcX, ew);
+}
+
+pub void simdExtract(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = simdVecTy(inst);
+    if (vt == null) { c->emit("\t# isel: simd extract bad type\n"); return; }
+    IrValue* vec = inst->nops > 0 ? inst->ops[0] : null;
+    IrValue* idx = inst->nops > 1 ? inst->ops[1] : null;
+    u32 ew = simdElemW(vt);
+    u32 lb = simdLaneBytes(vt);
+    u32 dvid = c->vregFor(&inst->base);
+
+    u32 vecBytes = simdVecBytes(vt);
+    if (idx != null && idx->kind == IrValueKind::ConstInt &&
+        (simdPacked(vt) || vecBytes <= 32))
+    {
+        u32 lane = (u32)(idx->valData & 0xFFFFFFFFu);
+        /* ymm: lanes in the low 128 bits take the xmm path directly;
+         * high-half lanes first vextract* the upper 128 into an xmm
+         * and extract within that half. */
+        u32 halfLane = lane;
+        bool highHalf = false;
+        if (vecBytes > 16)
+        {
+            u32 per128 = 16 / lb;
+            if (lane >= per128)
+            {
+                highHalf = true;
+                halfLane = lane - per128;
+            }
+        }
+        if (simdVecFloat(vt))
+        {
+            u8 useX = simdDstXmm(c, dvid);
+            u8 fsrc;
+            if (highHalf)
+            {
+                u8 vsrc = simdSrcXmm(c, vec, regs::XMM15);
+                fsrc = regs::XMM15;
+                c->emit("\tvextractf128 $1, ");
+                emitVecRegN(c, vsrc, vecBytes); c->emit(", ");
+                emitXmmReg(c, fsrc); c->emitLine("");
+            }
+            else fsrc = simdSrcXmm(c, vec, regs::XMM15);
+            simdExtractFloatLane(c, fsrc, halfLane, ew, dvid, useX);
+            return;
+        }
+        /* int lane -> gpr; src phys or XMM15 staging (no conflict —
+         * dst is a gpr) */
+        u8 srcX = simdSrcXmm(c, vec, regs::XMM15);
+        if (highHalf)
+        {
+            c->emit("\tvextracti128 $1, ");
+            emitVecRegN(c, srcX, vecBytes); c->emit(", ");
+            emitXmmReg(c, regs::XMM15); c->emitLine("");
+            srcX = regs::XMM15;
+        }
+        i32 dp = (i32)c->vregs[dvid].phys;
+        bool spilled = dp < 0 || c->vregs[dvid].klass != 0;
+        simdExtractIntLane(c, srcX, halfLane, ew, dvid, spilled);
+        return;
+    }
+
+    /* dynamic index: lane-wise via memory — width-agnostic now that
+     * simdVecToScratch spills the full vector; ymm needs AVX/AVX2
+     * for the spill moves, zmm stays gated */
+    if (vecBytes > 64 || (vecBytes > 16 && !simdWideOK(vt)))
+    { simdWideGuard(c, vt); return; }
+    if (idx == null) { c->emit("\t# isel: simd extract no index\n"); return; }
+
+    /* vec bytes -> rbp scratch (reuse spill slot when possible) */
+    i32 vecOff = -1;
+    i32 svid = isVRegOperand(vec) ? vmapFind(&c->vmap, vec) : -1;
+    if (svid >= 0 && c->vregs[(usize)svid].klass == 1 &&
+        c->vregs[(usize)svid].phys < 0 && c->vregs[(usize)svid].slot >= 0)
+        vecOff = spillOff(c, c->vregs[(usize)svid].slot);
+    else
+    {
+        vecOff = allocaSlotFor(c, &inst->base, SIMD_SCRATCH);
+        simdVecToScratch(c, vec, vecOff);
+    }
+    /* idx -> r10; addr -> r11 = rbp - vecOff + idx*lb */
+    loadToReg(c, idx, regs::SCRATCH_A, 64);
+    c->emit("\tleaq -"); c->emitI64((i64)vecOff); c->emit("(%rbp,%r10,");
+    c->emitU64((u64)lb); c->emit("), %r11\n");
+    if (simdVecFloat(vt))
+    {
+        u8 useX = simdDstXmm(c, dvid);
+        c->emit(ew <= 32 ? "\tmovss (%r11), " : "\tmovsd (%r11), ");
+        emitXmmReg(c, useX); c->emitLine("");
+        storeFromXmm(c, dvid, useX, ew);
+    }
+    else
+    {
+        i32 dp = (i32)c->vregs[dvid].phys;
+        bool spilled = dp < 0 || c->vregs[dvid].klass != 0;
+        u8 g = spilled ? regs::SCRATCH_A : (u8)dp;
+        c->emit("\t");
+        if (ew <= 8) c->emit("movzbl ");
+        else if (ew <= 16) c->emit("movzwl ");
+        else if (ew <= 32) c->emit("movl ");
+        else c->emit("movq ");
+        c->emit("(%r11), "); c->emit(regForWidth(g, ew <= 32 ? 32 : 64));
+        c->emitLine("");
+        if (spilled) storeToVReg(c, dvid, g, ew);
+    }
+}
+
+/* scalar bits -> gpr r10 (int) — float handled separately via xmm */
+void simdScalarToGpr(EmitCtx* c, IrValue* s, u32 ew, bool isFloat)
+{
+    if (isFloat)
+    {
+        u8 sx;
+        if (simdHasPhysXmm(c, s))
+        {
+            i32 svid = vmapFind(&c->vmap, s);
+            sx = (u8)c->vregs[(usize)svid].phys;
+        }
+        else
+        {
+            loadToXmm(c, s, regs::XMM15, ew);
+            sx = regs::XMM15;
+        }
+        c->emit(ew <= 32 ? "\tmovd " : "\tmovq ");
+        emitXmmReg(c, sx); c->emit(", ");
+        c->emit(ew <= 32 ? "%r10d" : "%r10"); c->emitLine("");
+    }
+    else
+    {
+        loadToReg(c, s, regs::SCRATCH_A, ew);
+    }
+}
+
+pub void simdInsert(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = simdVecTy(inst);
+    if (vt == null) { c->emit("\t# isel: simd insert bad type\n"); return; }
+    IrValue* vec = inst->nops > 0 ? inst->ops[0] : null;
+    IrValue* scalar = inst->nops > 1 ? inst->ops[1] : null;
+    IrValue* idx = inst->nops > 2 ? inst->ops[2] : null;
+    u32 ew = simdElemW(vt);
+    u32 lb = simdLaneBytes(vt);
+    bool isF = simdVecFloat(vt);
+    u32 dvid = c->vregFor(&inst->base);
+
+    u32 vecBytes = simdVecBytes(vt);
+    if (idx != null && idx->kind == IrValueKind::ConstInt && ew <= 32 &&
+        (simdPacked(vt) || (vecBytes <= 32 &&
+         (u64)(u32)(idx->valData & 0xFFFFFFFFu) * (u64)lb < 16)))
+    {
+        /* ymm: pinsr* writes the xmm view; legacy SSE preserves the
+         * ymm upper half, so low-128 lanes insert correctly. High
+         * lanes fall through to the scratch path. */
+        u32 lane = (u32)(idx->valData & 0xFFFFFFFFu);
+        u8 useX = simdDstXmm(c, dvid);
+        /* scalar bits FIRST — float scalars may stage through XMM15
+         * which the vec load would then clobber */
+        simdScalarToGpr(c, scalar, ew, isF);
+        /* dst = copy of src vec */
+        simdLoadVec(c, vec, useX);
+        if (ew <= 8)
+        {
+            c->emit("\tpinsrb $"); c->emitU64((u64)lane); c->emit(", %r10d, ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        else if (ew <= 16)
+        {
+            c->emit("\tpinsrw $"); c->emitU64((u64)lane); c->emit(", %r10d, ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tpinsrd $"); c->emitU64((u64)lane); c->emit(", %r10d, ");
+            emitXmmReg(c, useX); c->emitLine("");
+        }
+        simdStoreVec(c, dvid, useX);
+        return;
+    }
+
+    /* dynamic index, i64/f64 lane, high-half lane, or oversized:
+     * scratch path — memory-based, width-agnostic */
+    if (vecBytes > 64 || (vecBytes > 16 && !simdWideOK(vt)))
+    { simdWideGuard(c, vt); return; }
+    if (idx == null || scalar == null) { c->emit("\t# isel: simd insert bad ops\n"); return; }
+
+    i32 S = allocaSlotFor(c, &inst->base, SIMD_SCRATCH);
+    simdVecToScratch(c, vec, S);
+    /* scalar bits -> r11 (keeps r10 free for idx/addr) */
+    if (isF)
+    {
+        u8 sx;
+        if (simdHasPhysXmm(c, scalar))
+        {
+            i32 svid = vmapFind(&c->vmap, scalar);
+            sx = (u8)c->vregs[(usize)svid].phys;
+        }
+        else
+        {
+            loadToXmm(c, scalar, regs::XMM15, ew);
+            sx = regs::XMM15;
+        }
+        c->emit(ew <= 32 ? "\tmovd " : "\tmovq ");
+        emitXmmReg(c, sx); c->emit(", ");
+        c->emit(ew <= 32 ? "%r11d" : "%r11"); c->emitLine("");
+    }
+    else
+    {
+        loadToReg(c, scalar, regs::SCRATCH_B, ew);
+    }
+    /* idx -> r10; lane addr -> r10 = rbp - S + idx*lb */
+    loadToReg(c, idx, regs::SCRATCH_A, 64);
+    c->emit("\tleaq -"); c->emitI64((i64)S); c->emit("(%rbp,%r10,");
+    c->emitU64((u64)lb); c->emit("), %r10\n");
+    /* store scalar bits at (%r10) */
+    c->emit("\t");
+    if (ew <= 8) { c->emit("movb "); emitByteReg(c, regs::SCRATCH_B); }
+    else if (ew <= 16) { c->emit("movw "); emitWordReg(c, regs::SCRATCH_B); }
+    else if (ew <= 32) { c->emit("movl "); c->emit("%r11d"); }
+    else { c->emit("movq "); c->emit("%r11"); }
+    c->emit(", (%r10)\n");
+    u8 useX = simdDstXmm(c, dvid);
+    simdLoadMemReg(c, S, useX, vecBytes);
+    simdStoreVec(c, dvid, useX);
+}
+
+/* ================= shuffle ================= */
+
+pub void simdShuffle(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = simdVecTy(inst);
+    if (vt == null || inst->nops < 3) { c->emit("\t# isel: simd shuffle bad\n"); return; }
+    u32 ew = simdElemW(vt);
+    u32 nres = simdLanes(vt);
+    u32 dvid = c->vregFor(&inst->base);
+    u8 useX = simdDstXmm(c, dvid);
+    u32 n1 = inst->ops[0]->type != null ? inst->ops[0]->type->count : nres;
+
+    u64[64] mask;
+    bool allConst = nres <= 64;
+    bool single = true;
+    for (u32 j = 0; j < nres; j++)
+    {
+        IrValue* m = inst->ops[2 + j];
+        if (m == null || m->kind != IrValueKind::ConstInt) { allConst = false; break; }
+        mask[j] = m->valData;
+        if (mask[j] >= (u64)n1) single = false;
+    }
+    if (!allConst) { c->emit("\t# isel: simd shuffle nonconst mask\n"); return; }
+
+    /* fast paths need a free staging xmm when dst is spilled: only
+     * take them when src has a phys xmm or dst has a phys xmm. They
+     * are xmm-domain ops — only valid when both sources fit 128b. */
+    bool srcPacked = inst->ops[0]->type != null &&
+        simdVecBytes(inst->ops[0]->type) <= 16 &&
+        (inst->ops[1]->type == null ||
+         simdVecBytes(inst->ops[1]->type) <= 16);
+    bool dstPhys = simdVidHasXmm(c, dvid);
+    bool srcPhys = simdHasPhysXmm(c, inst->ops[0]);
+    bool fastOk = srcPacked && (dstPhys || srcPhys);
+
+    if (single && fastOk)
+    {
+        if (ew <= 32 && nres == 4)
+        {
+            /* pshufd: dst dword j = src dword mask[j] */
+            u32 imm = (u32)(mask[0] | (mask[1] << 2) | (mask[2] << 4) | (mask[3] << 6));
+            u8 srcX = simdSrcXmm(c, inst->ops[0], regs::XMM15);
+            if (srcX == useX && srcX == regs::XMM15)
+            {
+                /* same reg: pshufd in place is still correct */
+            }
+            c->emit("\tpshufd $"); c->emitU64((u64)imm); c->emit(", ");
+            emitXmmReg(c, srcX); c->emit(", "); emitXmmReg(c, useX);
+            c->emitLine("");
+            simdStoreVec(c, dvid, useX);
+            return;
+        }
+        if (ew > 32 && nres == 2)
+        {
+            u64 m0 = mask[0];
+            u64 m1 = mask[1];
+            u8 srcX = simdSrcXmm(c, inst->ops[0], regs::XMM15);
+            if (m0 == 0 && m1 == 1)
+            {
+                if (srcX != useX)
+                {
+                    c->emit("\tmovaps "); emitXmmReg(c, srcX); c->emit(", ");
+                    emitXmmReg(c, useX); c->emitLine("");
+                }
+            }
+            else if (m0 == 1 && m1 == 0)
+            {
+                c->emit("\tpshufd $0x4E, "); emitXmmReg(c, srcX); c->emit(", ");
+                emitXmmReg(c, useX); c->emitLine("");
+            }
+            else if (m0 == m1)
+            {
+                /* duplicate one qword: swap if needed then punpcklqdq */
+                if (m0 == 1)
+                {
+                    c->emit("\tpshufd $0x4E, "); emitXmmReg(c, srcX); c->emit(", ");
+                    emitXmmReg(c, useX); c->emitLine("");
+                }
+                else if (srcX != useX)
+                {
+                    c->emit("\tmovaps "); emitXmmReg(c, srcX); c->emit(", ");
+                    emitXmmReg(c, useX); c->emitLine("");
+                }
+                c->emit("\tpunpcklqdq "); emitXmmReg(c, useX); c->emit(", ");
+                emitXmmReg(c, useX); c->emitLine("");
+            }
+            else
+            {
+                c->emit("\t# isel: simd shuffle qword perm unsupported\n");
+                return;
+            }
+            simdStoreVec(c, dvid, useX);
+            return;
+        }
+    }
+
+    /* generic: both sources -> scratch, per-lane bit copy —
+     * memory-based so it works at any width the scratch holds */
+    u32 resBytes = vt != null ? simdVecBytes(vt) : 16;
+    u32 srcBytes = inst->ops[0]->type != null ?
+        simdVecBytes(inst->ops[0]->type) : resBytes;
+    u32 src2Bytes = inst->ops[1]->type != null ?
+        simdVecBytes(inst->ops[1]->type) : srcBytes;
+    if (resBytes > 32 || srcBytes > 32 || src2Bytes > 32 ||
+        (resBytes > 16 && !simdWideOK(vt)) ||
+        (srcBytes > 16 && (inst->ops[0]->type == null ||
+         !simdWideOK(inst->ops[0]->type))) ||
+        (src2Bytes > 16 && (inst->ops[1]->type == null ||
+         !simdWideOK(inst->ops[1]->type))))
+    { simdWideGuard(c, vt); return; }
+    if (src2Bytes > srcBytes) srcBytes = src2Bytes;
+    u32 lb = simdLaneBytes(vt);
+    i32 S = allocaSlotFor(c, &inst->base, SIMD_SCRATCH);
+    simdVecToScratch(c, inst->ops[0], S);
+    simdVecToScratch(c, inst->nops > 1 ? inst->ops[1] : null,
+                     S - (i32)srcBytes);
+    i32 dBase = S - 2 * (i32)srcBytes;
+    for (u32 j = 0; j < nres; j++)
+    {
+        u64 mi = mask[j];
+        u32 srcBase = 0;
+        u64 lane = mi;
+        if (mi >= (u64)n1) { srcBase = srcBytes; lane = mi - (u64)n1; }
+        /* sources pack downward in magnitude from S; lanes grow up
+         * from each base — both offsets subtract */
+        i32 so = S - (i32)srcBase - (i32)(lane * (u64)lb);
+        i32 dOff = dBase - (i32)(j * lb);
+        c->emit("\t");
+        if (ew <= 8) c->emit("movzbl ");
+        else if (ew <= 16) c->emit("movzwl ");
+        else if (ew <= 32) c->emit("movl ");
+        else c->emit("movq ");
+        c->emit("-"); c->emitI64((i64)so); c->emit("(%rbp), ");
+        c->emit(ew <= 32 ? "%r10d" : "%r10"); c->emitLine("");
+        c->emit("\t");
+        if (ew <= 8) { c->emit("movb "); emitByteReg(c, regs::SCRATCH_A); }
+        else if (ew <= 16) { c->emit("movw "); emitWordReg(c, regs::SCRATCH_A); }
+        else if (ew <= 32) { c->emit("movl "); c->emit("%r10d"); }
+        else { c->emit("movq "); c->emit("%r10"); }
+        c->emit(", -"); c->emitI64((i64)dOff); c->emit("(%rbp)\n");
+    }
+    simdLoadMemReg(c, dBase, useX, resBytes);
+    simdStoreVec(c, dvid, useX);
+}
+
+/* ================= vector load / store ================= */
+
+/* exact-size memory -> scratch copy for sub-128 vectors */
+void simdCopyMemToScratch(EmitCtx* c, u8 addrR, i32 S, u32 bytes)
+{
+    u32 done = 0;
+    while (done + 8 <= bytes)
+    {
+        c->emit("\tmovq "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit("), %r10\n");
+        c->emit("\tmovq %r10, -"); c->emitI64((i64)(S - (i32)done));
+        c->emit("(%rbp)\n");
+        done += 8;
+    }
+    u32 rem = bytes - done;
+    if (rem >= 4)
+    {
+        c->emit("\tmovl "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit("), %r10d\n");
+        c->emit("\tmovl %r10d, -"); c->emitI64((i64)(S - (i32)done));
+        c->emit("(%rbp)\n");
+        done += 4; rem -= 4;
+    }
+    if (rem >= 2)
+    {
+        c->emit("\tmovzwl "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit("), %r10d\n");
+        c->emit("\tmovw %r10w, -"); c->emitI64((i64)(S - (i32)done));
+        c->emit("(%rbp)\n");
+        done += 2; rem -= 2;
+    }
+    if (rem >= 1)
+    {
+        c->emit("\tmovzbl "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit("), %r10d\n");
+        c->emit("\tmovb %r10b, -"); c->emitI64((i64)(S - (i32)done));
+        c->emit("(%rbp)\n");
+        done += 1;
+    }
+    /* zero the rest of the 16B scratch slot */
+    for (u32 o = done; o + 8 <= 16; o += 8)
+    {
+        c->emit("\tmovq $0, %r10\n\tmovq %r10, -");
+        c->emitI64((i64)(S - (i32)o)); c->emit("(%rbp)\n");
+    }
+    if (done < 16 && (done % 8) != 0)
+    {
+        u32 o = done;
+        while (o < 16 && (o % 8) != 0) { o++; }
+        /* bytes between done and next qword boundary already copied;
+         * zero any remaining tail bytes */
+        for (u32 p = done; p < 16 && (p / 8) * 8 + 8 > bytes; p++)
+        {
+            if (p >= bytes)
+            {
+                c->emit("\tmovb $0, -"); c->emitI64((i64)(S - (i32)p));
+                c->emit("(%rbp)\n");
+            }
+        }
+    }
+}
+
+pub void simdVecLoad(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = inst->base.type;
+    if (vt == null || vt->kind != IrTypeKind::Vector)
+    { c->emit("\t# isel: simd load bad type\n"); return; }
+    u32 bytes = simdVecBytes(vt);
+    IrValue* addr = inst->nops > 0 ? inst->ops[0] : null;
+    u32 dvid = c->vregFor(&inst->base);
+    u8 useX = simdDstXmm(c, dvid);
+
+    if (bytes == 16 || bytes == 32 || bytes == 64)
+    {
+        bool wide = bytes > 16;
+        if (wide && !simdWideOK(vt))
+        {
+            c->emit("\t# isel: simd load oversized vector\n");
+            return;
+        }
+        if (addr != null && (addr->kind == IrValueKind::Global ||
+            addr->kind == IrValueKind::Func || addr->kind == IrValueKind::StringConst))
+        {
+            emitVecMovMem(c, bytes);
+            emitRipSymName(c, addr); c->emit("(%rip), ");
+            emitVecRegN(c, useX, bytes); c->emitLine("");
+        }
+        else
+        {
+            i32 avid = isVRegOperand(addr) ? vmapFind(&c->vmap, addr) : -1;
+            u8 addrR;
+            if (avid >= 0 && c->vregs[(usize)avid].phys >= 0)
+                addrR = (u8)c->vregs[(usize)avid].phys;
+            else
+            {
+                loadToReg(c, addr, regs::SCRATCH_B, 64);
+                addrR = regs::SCRATCH_B;
+            }
+            emitVecMovMem(c, bytes); c->emit("(");
+            c->emit(regName(addrR)); c->emit("), ");
+            emitVecRegN(c, useX, bytes); c->emitLine("");
+        }
+        simdStoreVecW(c, dvid, useX, bytes);
+        return;
+    }
+    /* odd widths (17..31B, 33..63B) have no correct path: a wider
+     * vector move would read/write past the object, and the xmm path
+     * truncates. Guard loudly rather than emit wrong code. */
+    if (bytes > 16 && bytes != 32 && bytes != 64)
+    {
+        c->emit("\t# isel: simd load odd vector width\n");
+        return;
+    }
+    /* sub-128-bit: exact-size copy into scratch then movups */
+    i32 S = allocaSlotFor(c, &inst->base, SIMD_SCRATCH);
+    i32 avid = isVRegOperand(addr) ? vmapFind(&c->vmap, addr) : -1;
+    u8 addrR;
+    if (avid >= 0 && c->vregs[(usize)avid].phys >= 0)
+        addrR = (u8)c->vregs[(usize)avid].phys;
+    else
+    {
+        loadToReg(c, addr, regs::SCRATCH_B, 64);
+        addrR = regs::SCRATCH_B;
+    }
+    simdCopyMemToScratch(c, addrR, S, bytes);
+    c->emit("\tmovups -"); c->emitI64((i64)S); c->emit("(%rbp), ");
+    emitXmmReg(c, useX); c->emitLine("");
+    simdStoreVec(c, dvid, useX);
+}
+
+pub void simdVecStore(EmitCtx* c, IrInst* inst)
+{
+    IrValue* val = inst->nops > 0 ? inst->ops[0] : null;
+    IrValue* addr = inst->nops > 1 ? inst->ops[1] : null;
+    IrType* vt = val != null ? val->type : null;
+    if (vt == null || vt->kind != IrTypeKind::Vector)
+    { c->emit("\t# isel: simd store bad val type\n"); return; }
+    u32 bytes = simdVecBytes(vt);
+
+    /* vector -> xmm (XMM15 staging for non-phys) */
+    u8 srcX = regs::XMM15;
+    if (simdHasPhysXmm(c, val))
+    {
+        i32 vvid = vmapFind(&c->vmap, val);
+        srcX = (u8)c->vregs[(usize)vvid].phys;
+    }
+    else
+    {
+        simdLoadVec(c, val, regs::XMM15);
+    }
+
+    /* addr -> gpr */
+    i32 avid = isVRegOperand(addr) ? vmapFind(&c->vmap, addr) : -1;
+    u8 addrR;
+    if (avid >= 0 && c->vregs[(usize)avid].phys >= 0)
+        addrR = (u8)c->vregs[(usize)avid].phys;
+    else
+    {
+        loadToReg(c, addr, regs::SCRATCH_B, 64);
+        addrR = regs::SCRATCH_B;
+    }
+
+    if (bytes == 16 || bytes == 32 || bytes == 64)
+    {
+        if (bytes > 16 && !simdWideOK(vt))
+        {
+            c->emit("\t# isel: simd store oversized vector\n");
+            return;
+        }
+        emitVecMovMem(c, bytes);
+        emitVecRegN(c, srcX, bytes); c->emit(", (");
+        c->emit(regName(addrR)); c->emit(")"); c->emitLine("");
+        return;
+    }
+    if (bytes > 16 && bytes != 32 && bytes != 64)
+    {
+        c->emit("\t# isel: simd store odd vector width\n");
+        return;
+    }
+    /* sub-128: spill xmm to scratch, exact-size gpr copy out */
+    i32 S = allocaSlotFor(c, &inst->base, SIMD_SCRATCH);
+    c->emit("\tmovups "); emitXmmReg(c, srcX); c->emit(", -");
+    c->emitI64((i64)S); c->emit("(%rbp)\n");
+    u32 done = 0;
+    while (done + 8 <= bytes)
+    {
+        c->emit("\tmovq -"); c->emitI64((i64)(S - (i32)done)); c->emit("(%rbp), %r10\n");
+        c->emit("\tmovq %r10, "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit(")\n");
+        done += 8;
+    }
+    u32 rem = bytes - done;
+    if (rem >= 4)
+    {
+        c->emit("\tmovl -"); c->emitI64((i64)(S - (i32)done)); c->emit("(%rbp), %r10d\n");
+        c->emit("\tmovl %r10d, "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit(")\n");
+        done += 4; rem -= 4;
+    }
+    if (rem >= 2)
+    {
+        c->emit("\tmovzwl -"); c->emitI64((i64)(S - (i32)done)); c->emit("(%rbp), %r10d\n");
+        c->emit("\tmovw %r10w, "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit(")\n");
+        done += 2; rem -= 2;
+    }
+    if (rem >= 1)
+    {
+        c->emit("\tmovzbl -"); c->emitI64((i64)(S - (i32)done)); c->emit("(%rbp), %r10d\n");
+        c->emit("\tmovb %r10b, "); c->emitI64((i64)done); c->emit("(");
+        c->emit(regName(addrR)); c->emit(")\n");
+    }
+}
+
+/* ================= phi copies ================= */
+
+/* vector copy src -> dst vreg home at the dst type's width. Direct
+ * reg/slot moves when both homes are known; XMM15 staging otherwise. */
+pub void simdCopyVec(EmitCtx* c, IrValue* src, u32 dstVid)
+{
+    VReg* dr = &c->vregs[dstVid];
+    if (dr->klass != 1) { c->emit("\t# isel: simdCopyVec non-xmm dst\n"); return; }
+    u32 nb = 16;
+    if (dr->type != null && dr->type->kind == IrTypeKind::Vector)
+        nb = simdVecBytes(dr->type);
+    if (nb > 64 || (nb > 16 && !simdWideOK(dr->type)))
+    { simdWideGuard(c, dr->type); return; }
+    i32 svid = isVRegOperand(src) ? vmapFind(&c->vmap, src) : -1;
+    if (svid >= 0 && c->vregs[(usize)svid].klass == 1)
+    {
+        VReg* sr = &c->vregs[(usize)svid];
+        if (sr->phys >= 0 && dr->phys >= 0)
+        {
+            if ((u8)sr->phys != (u8)dr->phys)
+                simdMoveRegReg(c, (u8)sr->phys, (u8)dr->phys, nb);
+            return;
+        }
+        if (sr->phys >= 0 && dr->phys < 0 && dr->slot >= 0)
+        {
+            simdStoreRegMem(c, (u8)sr->phys, spillOff(c, dr->slot), nb);
+            return;
+        }
+        if (sr->phys < 0 && sr->slot >= 0 && dr->phys >= 0)
+        {
+            simdLoadMemReg(c, spillOff(c, sr->slot), (u8)dr->phys, nb);
+            return;
+        }
+        if (sr->phys < 0 && sr->slot >= 0 && dr->slot >= 0)
+        {
+            /* spill->spill: route through XMM15 */
+            simdLoadMemReg(c, spillOff(c, sr->slot), regs::XMM15, nb);
+            simdStoreRegMem(c, regs::XMM15, spillOff(c, dr->slot), nb);
+            return;
+        }
+    }
+    simdLoadVecW(c, src, regs::XMM15, nb);
+    simdStoreVecW(c, dstVid, regs::XMM15, nb);
+}
+
+/* ================= scratch pre-scan predicate ================= */
+
+/* precise mirror of the isel paths: number of SIMD_SCRATCH slots the
+ * inst will consume via allocaSlotFor. Two kinds: one slot keyed by
+ * the inst itself (slow paths, sub-128 load/store) plus one per
+ * DISTINCT const-vector operand value (slots dedup by value, so
+ * counting per-inst over-reserves — safe). Over-approximation is
+ * fine; under-reservation overflows the frame. */
+pub u32 simdScratchSlots(EmitCtx* c, IrInst* inst)
+{
+    IrType* vt = simdVecTy(inst);
+    if (vt == null) return 0;
+    u32 nb = simdVecBytes(vt);
+    u32 slots = 0;
+    for (u32 i = 0; i < inst->nops; i++)
+    {
+        IrValue* o = inst->ops[i];
+        if (o == null || !simdIsConstVec(o)) continue;
+        bool dup = false;
+        for (u32 j = 0; j < i; j++)
+            if (inst->ops[j] == o) { dup = true; break; }
+        if (!dup) slots++;
+    }
+    if (nb > 32 || (nb > 16 && nb != 32)) return slots; /* guarded */
+    bool wideOK = nb <= 16 || simdWideOK(vt);
+
+    switch (inst->opcode)
+    {
+        IrOpcode::VecAdd | IrOpcode::VecSub |
+        IrOpcode::VecFAdd | IrOpcode::VecFSub | IrOpcode::VecFMul | IrOpcode::VecFDiv |
+        IrOpcode::VecBroadcast => { return slots; },
+        IrOpcode::VecMul => {
+            u32 ew = simdElemW(vt);
+            if (!(ew == 16 || ew == 32) && wideOK) slots++;
+            return slots;
+        },
+        IrOpcode::VecDiv => { if (wideOK) slots++; return slots; },
+        IrOpcode::VecMin | IrOpcode::VecMax => {
+            if (simdVecFloat(vt)) return slots;
+            u32 ew = simdElemW(vt);
+            if (!(ew == 8 || ew == 16 || ew == 32) && wideOK) slots++;
+            return slots;
+        },
+        IrOpcode::ShuffleVector => {
+            /* generic scratch path — fast xmm paths don't need it,
+             * but reserving anyway is harmless */
+            if (wideOK) slots++;
+            return slots;
+        },
+        IrOpcode::ExtractElement => {
+            IrValue* idx = inst->nops > 1 ? inst->ops[1] : null;
+            if (idx == null || idx->kind != IrValueKind::ConstInt)
+            { if (wideOK) slots++; return slots; }
+            return slots;
+        },
+        IrOpcode::InsertElement => {
+            IrValue* idx = inst->nops > 2 ? inst->ops[2] : null;
+            bool fastPath = false;
+            if (idx != null && idx->kind == IrValueKind::ConstInt &&
+                simdElemW(vt) <= 32)
+            {
+                u32 lane = (u32)(idx->valData & 0xFFFFFFFFu);
+                u32 lb = simdLaneBytes(vt);
+                fastPath = simdPacked(vt) ||
+                    (nb <= 32 && (u64)lane * (u64)lb < 16);
+            }
+            if (!fastPath && wideOK) slots++;
+            return slots;
+        },
+        IrOpcode::Load | IrOpcode::Store => {
+            /* scratch only for sub-128 vectors; 16B/32B go straight
+             * to movups/vmovdqu, odd widths are guarded */
+            if (nb < 16) slots++;
+            return slots;
+        },
+        else => { return slots; },
+    }
+}
+
+/* ================= dispatch ================= */
+
+pub void simdVecOp(EmitCtx* c, IrInst* inst)
+{
+    /* width gate: 32B (ymm) and 64B (zmm, AVX512F + BW for
+     * sub-dword lanes) cover the op set — packed binops, fp arith,
+     * min/max, broadcast, mul/div/minmax via the width-aware
+     * lane-wise fallback, extract/insert via scratch paths, vector
+     * load/store. Shuffle has no zmm packed form and self-guards;
+     * odd widths (17..31B, 33..63B) have no correct path. */
+    IrType* wvt = simdVecTy(inst);
+    u32 nb = wvt != null ? simdVecBytes(wvt) : 0;
+    if (nb > 64 || (nb > 16 && nb != 32 && nb != 64))
+    {
+        simdWideGuard(c, wvt);
+        return;
+    }
+    if (nb == 32 || nb == 64)
+    {
+        bool ok = false;
+        switch (inst->opcode)
+        {
+            IrOpcode::VecAdd | IrOpcode::VecSub |
+            IrOpcode::VecFAdd | IrOpcode::VecFSub |
+            IrOpcode::VecFMul | IrOpcode::VecFDiv |
+            IrOpcode::VecMin | IrOpcode::VecMax |
+            IrOpcode::VecBroadcast | IrOpcode::VecMul |
+            IrOpcode::VecDiv | IrOpcode::ShuffleVector |
+            IrOpcode::InsertElement => { ok = true; break; }
+            /* extract self-guards: const lanes in the low 128 bits
+             * take the xmm path, everything else hits the loud
+             * oversized comment inside simdExtract */
+            IrOpcode::ExtractElement => { ok = true; break; }
+            else => { ok = false; break; }
+        }
+        if (!ok)
+        {
+            simdWideGuard(c, wvt);
+            return;
+        }
+    }
+    switch (inst->opcode)
+    {
+        IrOpcode::VecAdd => { simdBinOp(c, inst, "padd"); return; },
+        IrOpcode::VecSub => { simdBinOp(c, inst, "psub"); return; },
+        IrOpcode::VecMul => {
+            IrType* vt = simdVecTy(inst);
+            u32 ew = vt != null ? simdElemW(vt) : 64;
+            if (ew == 16) { simdBinOp(c, inst, "pmullw"); return; }
+            if (ew == 32) { simdBinOp(c, inst, "pmulld"); return; }
+            simdSlowBin(c, inst); return;
+        },
+        IrOpcode::VecDiv => { simdSlowBin(c, inst); return; },
+        IrOpcode::VecFAdd => { simdFloatBin(c, inst, "add"); return; },
+        IrOpcode::VecFSub => { simdFloatBin(c, inst, "sub"); return; },
+        IrOpcode::VecFMul => { simdFloatBin(c, inst, "mul"); return; },
+        IrOpcode::VecFDiv => { simdFloatBin(c, inst, "div"); return; },
+        IrOpcode::VecMin => { simdMinMax(c, inst, true); return; },
+        IrOpcode::VecMax => { simdMinMax(c, inst, false); return; },
+        IrOpcode::VecBroadcast => { simdBroadcast(c, inst); return; },
+        IrOpcode::ShuffleVector => { simdShuffle(c, inst); return; },
+        IrOpcode::ExtractElement => { simdExtract(c, inst); return; },
+        IrOpcode::InsertElement => { simdInsert(c, inst); return; },
+        else => { c->emit("\t# isel: unknown vec op\n"); return; },
+    }
+}

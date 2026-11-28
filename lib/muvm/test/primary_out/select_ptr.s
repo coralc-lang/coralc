@@ -18,7 +18,7 @@ main:                                   # @main
 .LBB1_3:
 	leaq	-16(%rbp), %rdi
 	leaq	-32(%rbp), %rsi
-	cmpq	$0, %r8
+	testq	%r8, %r8
 	sete	%r8b
 	movzbl	%r8b, %r8d
 	movq	%rsi, %r9

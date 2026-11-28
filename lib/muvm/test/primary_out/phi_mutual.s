@@ -13,24 +13,20 @@ main:                                   # @main
 	movq	%rsp, %rbp
 	.cfi_def_cfa_register %rbp
 	subq	$16, %rsp
-	movq	%rdi, %rsi
 # %bb.0:
 .LBB1_3:
-	leaq	-16(%rbp), %rdi
-	movq	%rdi, %rsi
-	movq	%rdi, %r8
-	movq	%r8, %r10
-	movq	%r10, %rsi
-	movq	%rsi, %r8
-	jmp	.LBB1_6
+	leaq	-16(%rbp), %rsi
+	movq	%r9, %r10
+	movq	%rsi, %r9
+	movq	%rsi, %r11
+	# phi cycle overflow
 # %bb.1:
 .LBB1_6:
-	cmpq	$10, %rsi
-	jge	.LBB1_7
-	jmp	.LBB1_6
+	cmpq	$10, %rdi
+	jl	.LBB1_6
 # %bb.2:
 .LBB1_7:
-	movq	(%rsi), %rdi
+	movq	(%rax), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

@@ -7,7 +7,7 @@
 # Function: @main
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ leaf ]
-# Stack Frame: 192 bytes
+# Stack Frame: 384 bytes
 #   arg[0] -> -8(%rbp)
 # ========================================================
     .text
@@ -16,7 +16,7 @@
 main:
     pushq %rbp
     movq %rsp, %rbp
-    subq $192, %rsp
+    subq $384, %rsp
     movq %rdi, -8(%rbp)
 .Lmain_BB3:
     leaq -40(%rbp), %rax
