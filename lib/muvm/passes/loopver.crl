@@ -38,7 +38,7 @@
 import muvm::passes::common { gVerbose, muvmMatchAffine };
 import muvm::irOps { IrOpcode, IrICmpPred };
 import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual, FunctionAnalysisCache };
-import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeDominates };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeDominates, irDomtreeIdom };
 import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
 import muvm::passes::alias_analysis { AliasAnalysis };
 import muvm::irMetadata { attachInstMetadata, addInt, addIRValue, MetadataSet };
@@ -154,6 +154,56 @@ pub struct LoopVerPass
             return self.ctx->irTypeSizeOf(t->elem);
         }
         return 1;
+    }
+
+    // all outside predecessor BLOCKS of the loop header (deduped).
+    // Fills out[] (capacity cap); returns count, or 0xFFFFFFFF if a
+    // block reaches the header by more than one edge (unsupported).
+    u32 findEntries(IrLoop* lp, IrBlock** out, u32 cap)
+    {
+        u32 n = 0;
+        for (u32 bi = 0; bi < self.func->nblocks; bi++)
+        {
+            IrBlock* b = self.func->blocks[bi];
+            if (b == null || self.inLoop(lp, b)) continue;
+            // count terminator operands that are the header block
+            u32 edges = 0;
+            if (b->ninsts > 0)
+            {
+                IrInst* tm = b->insts[b->ninsts - 1];
+                for (u32 oi = 0; oi < tm->nops; oi++)
+                {
+                    IrValue* ov = tm->ops[oi];
+                    if (ov != null && ov->kind == IrValueKind::Block &&
+                        (IrBlock*)ov == lp->header) edges++;
+                }
+            }
+            if (edges == 0) continue;
+            if (edges > 1) return 0xFFFFFFFF;
+            if (n >= cap) return 0xFFFFFFFF;
+            out[n++] = b;
+        }
+        return n;
+    }
+
+    // nearest common dominator of blocks[0..n): lift cand up the idom
+    // chain until it dominates every member. Returns null if any block
+    // is unreachable in the domtree.
+    IrBlock* commonDom(IrBlock** bs, u32 n)
+    {
+        if (n == 0) return null;
+        IrBlock* cand = bs[0];
+        for (u32 i = 1; i < n; i++)
+        {
+            u32 guard = 0;
+            while (!irDomtreeDominates(self.dt, cand, bs[i]))
+            {
+                IrBlock* id = irDomtreeIdom(self.dt, cand);
+                if (id == null || id == cand || guard++ > 100000) return null;
+                cand = id;
+            }
+        }
+        return cand;
     }
 
     // single outside predecessor of the loop: one block ending `br
@@ -696,6 +746,135 @@ pub struct LoopVerPass
         addInt(md, "lv.n", (usize)np);
     }
 
+    // Multi-entry merge: create block M as the single outside pred of
+    // the header. Each entry P_i's terminator operand `header` is
+    // rewritten to M; header phis lose their (v_i, P_i) pairs and gain
+    // (m_phi, M) where m_phi is a new phi in M carrying the same
+    // (v_i, P_i) pairs. M->succs = [header] (versionLoop appends the
+    // fast edge). `checkSite` (common dominator of the entries) is
+    // where the runtime checks are emitted — it dominates M because it
+    // dominates every P_i. Returns M or null (no mutation on failure).
+    IrBlock* buildMergePreheader(IrLoop* lp, IrBlock** entries, u32 nent)
+    {
+        // validate first: every outside pair's pred must be an entry,
+        // and no phi may be fed only from outside (M couldn't carry it)
+        for (u32 ii = 0; ii < lp->header->ninsts; ii++)
+        {
+            IrInst* phi = lp->header->insts[ii];
+            if (phi == null || phi->opcode != IrOpcode::Phi) break;
+            u32 nIn = 0; u32 nOut = 0;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                if (pb != null && self.inLoop(lp, pb)) { nIn++; continue; }
+                nOut++;
+                bool found = false;
+                for (u32 e = 0; e < nent; e++)
+                    if (entries[e] == pb) { found = true; break; }
+                if (!found) return null;
+            }
+            if (nOut > 0 && nIn == 0) return null;
+        }
+
+        u8[32] buf;
+        u32 n = 0;
+        buf[n++] = 'l'; buf[n++] = 'v'; buf[n++] = 'm';
+        buf[n++] = '_';
+        n += u64dec((u64)(self.serial * 1000 + self.func->nblocks), buf + n);
+        IrBlock* M = self.ctx->createBlock(str::fromParts((u8*)buf, (usize)n));
+        self.func->addBlock(M);
+
+        // per header phi: build m_phi in M carrying the outside
+        // (value,pred) pairs, then rewrite the header phi to
+        // (inside pairs...) + (m_phi, M)
+        for (u32 ii = 0; ii < lp->header->ninsts; ii++)
+        {
+            IrInst* phi = lp->header->insts[ii];
+            if (phi == null || phi->opcode != IrOpcode::Phi) break;
+            u32 nIn = 0; u32 nOut = 0;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                if (pb != null && self.inLoop(lp, pb)) nIn++;
+                else nOut++;
+            }
+            if (nOut == 0) continue;
+            // nIn > 0 guaranteed by upfront validation
+            u32 mops = nOut * 2;
+            IrValue** mopsArr = alloc<IrValue*>((usize)mops);
+            u32 mi = 0;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                if (pb != null && self.inLoop(lp, pb)) continue;
+                mopsArr[mi] = phi->ops[pi];
+                mopsArr[mi + 1] = phi->ops[pi + 1];
+                mi += 2;
+            }
+            IrInst* mphi = self.ctx->createInst(IrOpcode::Phi, phi->base.type,
+                                                mopsArr, mops, 0, 0);
+            dealloc<IrValue*>(mopsArr);
+            for (u32 x = 0; x < mops; x++)
+                if (mphi->ops[x] != null) mphi->ops[x]->addUser(mphi);
+            M->addInst(mphi);
+
+            // header phi: keep inside pairs, append (m_phi, M)
+            u32 nn = nIn * 2 + 2;
+            IrValue** no = alloc<IrValue*>((usize)nn);
+            u32 ni = 0;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                if (pb == null || !self.inLoop(lp, pb)) continue;
+                no[ni] = phi->ops[pi];
+                no[ni + 1] = phi->ops[pi + 1];
+                ni += 2;
+            }
+            no[ni] = &mphi->base;
+            no[ni + 1] = &M->base;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                if (pb != null && self.inLoop(lp, pb)) continue;
+                if (phi->ops[pi] != null) phi->ops[pi]->removeUser(phi);
+                if (phi->ops[pi + 1] != null) phi->ops[pi + 1]->removeUser(phi);
+            }
+            dealloc<IrValue*>(phi->ops);
+            phi->ops = no;
+            phi->nops = nn;
+            phi->capOps = nn;
+            (&mphi->base)->addUser(phi);
+            (&M->base)->addUser(phi);
+        }
+
+        // redirect each entry's terminator operand header -> M, fix
+        // succ/pred links
+        for (u32 e = 0; e < nent; e++)
+        {
+            IrBlock* P = entries[e];
+            IrInst* tm = P->insts[P->ninsts - 1];
+            bool hit = false;
+            for (u32 oi = 0; oi < tm->nops; oi++)
+            {
+                IrValue* ov = tm->ops[oi];
+                if (ov != null && ov->kind == IrValueKind::Block &&
+                    (IrBlock*)ov == lp->header)
+                {
+                    ov->removeUser(tm);
+                    tm->ops[oi] = &M->base;
+                    (&M->base)->addUser(tm);
+                    hit = true;
+                }
+            }
+            if (!hit) return null;
+            P->removeSucc(lp->header);
+            lp->header->removePred(P);
+            P->addSucc(M);           // also M->addPred(P)
+        }
+        M->addSucc(lp->header);       // M->succs=[header]; header.preds+={M}
+        return M;
+    }
+
     bool versionLoop(IrLoop* lp)
     {
         if (lp == null || lp->header == null) return false;
@@ -705,20 +884,46 @@ pub struct LoopVerPass
         {
             if (hn.ptr[0] == 'l' && hn.ptr[1] == 'v' && hn.ptr[2] == 'f') return false;
         }
-        IrBlock* pre = self.findPreheader(lp);
-        if (pre == null) return false;
+        // entries: outside pred blocks of the header
+        IrBlock*[16] entries;
+        u32 nent = self.findEntries(lp, entries, 16);
+        if (nent == 0 || nent == 0xFFFFFFFF) return false;
+        IrBlock* pre = null;      // block whose terminator becomes the dispatch
+        IrBlock* checkSite = null; // where the runtime checks are emitted
+        bool merged = false;
+        if (nent == 1)
+        {
+            pre = self.findPreheader(lp);
+            if (pre == null) return false;
+            checkSite = pre;
+        }
+        else
+        {
+            checkSite = self.commonDom(entries, nent);
+            if (checkSite == null || self.inLoop(lp, checkSite)) return false;
+        }
         IrValue* iv = null;
         u32 trip = self.loopTripCount(lp, &iv);
         if (trip == 0xFFFFFFFF || trip < 2) return false;
         if (iv == null) return false;
-        // bases must be usable in preheader
+        // bases must be usable at the check site
         LvAliasPair[LV_MAX_PAIRS] pairs;
         u32 np = self.findAliasPairs(lp, iv, trip, pairs);
         if (np == 0) return false;
         for (u32 i = 0; i < np; i++)
         {
-            if (!self.baseOk(lp, pre, pairs[i].baseA) ||
-                !self.baseOk(lp, pre, pairs[i].baseB)) return false;
+            if (!self.baseOk(lp, checkSite, pairs[i].baseA) ||
+                !self.baseOk(lp, checkSite, pairs[i].baseB)) return false;
+        }
+
+        if (nent > 1)
+        {
+            // thread all entries through a fresh merge block M; M becomes
+            // the single outside pred and the dispatch site
+            self.serial++;
+            pre = self.buildMergePreheader(lp, entries, nent);
+            if (pre == null) return false;
+            merged = true;
         }
 
         // clone
@@ -726,14 +931,10 @@ pub struct LoopVerPass
         IrBlock* fastHdr = self.cloneLoop(lp, pre, self.serial * 1000 + lp->nblocks);
         if (fastHdr == null) return false;
 
-        // emit checks into preheader before its terminator
-        IrValue* ok = self.emitChecks(pre, pairs, np);
+        // emit checks at the dominating site (preheader or entry NCD)
+        IrValue* ok = self.emitChecks(checkSite, pairs, np);
         if (ok == null) return false;
 
-        // rewrite preheader terminator: br header -> cond_br ok,
-        // fastHdr, header
-        IrInst* pt = pre->insts[pre->ninsts - 1];
-        if (pt == null || pt->opcode != IrOpcode::Br) return false;
         IrValue** cops = alloc<IrValue*>((usize)3);
         cops[0] = ok;
         cops[1] = &fastHdr->base;
@@ -743,8 +944,20 @@ pub struct LoopVerPass
         ok->addUser(cb);
         (&fastHdr->base)->addUser(cb);
         (&lp->header->base)->addUser(cb);
-        pt->erase();
-        pre->addInst(cb);
+        if (merged)
+        {
+            // M has no terminator yet — append the dispatch
+            pre->addInst(cb);
+        }
+        else
+        {
+            // rewrite preheader terminator: br header -> cond_br ok,
+            // fastHdr, header
+            IrInst* pt = pre->insts[pre->ninsts - 1];
+            if (pt == null || pt->opcode != IrOpcode::Br) return false;
+            pt->erase();
+            pre->addInst(cb);
+        }
         // succs were [header]; addSucc appended fastHdr -> [header,
         // fastHdr]. The parser builds succs in terminator operand
         // order (true target first), so swap to [fastHdr, header] —
