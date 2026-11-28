@@ -199,7 +199,168 @@ pub struct IfSwitchPass
             }
         }
         if (!ok) { dealloc<SwCase>(cases); dealloc<IrBlock*>(chain); return false; }
+        bool r = self.emitSwitch(H, dt, x, cases, ncases, dflt, chain, nchain, c0);
+        dealloc<SwCase>(cases);
+        dealloc<IrBlock*>(chain);
+        return r;
+    }
 
+    // `icmp ult/ule ty %x, CONST` — the case lives on the TRUE edge
+    // (x < bound). Only the val-first form is supported: `K < x` is an
+    // unbounded-above class that cannot be enumerated. Bound is
+    // normalized to exclusive (ule K -> K+1). Restricted to i64 so
+    // ConstInt valData semantics are unambiguous.
+    bool matchRangeTest(IrBlock* bb, IrValue** valOut, u64* boundOut,
+                        IrInst** cmpOut)
+    {
+        *valOut = null; *boundOut = 0; *cmpOut = null;
+        if (bb == null || bb->ninsts < 2) return false;
+        IrInst* term = bb->insts[bb->ninsts - 1];
+        if (term == null || term->opcode != IrOpcode::CondBr) return false;
+        if (term->nops < 3) return false;
+        IrValue* cond = term->ops[0];
+        if (cond == null || cond->kind != IrValueKind::Inst) return false;
+        IrInst* ci = (IrInst*)cond;
+        if (ci->opcode != IrOpcode::ICmp || ci->nops < 2) return false;
+        if (ci->icmpPred != IrICmpPred::Ult && ci->icmpPred != IrICmpPred::Ule)
+            return false;
+        if (ci->base.nusers != 1) return false;
+        IrValue* a = ci->ops[0];
+        IrValue* b = ci->ops[1];
+        if (a == null || b == null) return false;
+        if (b->kind != IrValueKind::ConstInt || a->kind == IrValueKind::ConstInt)
+            return false;
+        IrValue* val = a;
+        IrValue* k = b;
+        if (k->type == null || val->type == null || k->type != val->type)
+            return false;
+        if (!self.intScalarType(val->type)) return false;
+        if (val->type->width != 64) return false;
+        u64 bound = k->valData;
+        if (ci->icmpPred == IrICmpPred::Ule)
+        {
+            if (bound == 0xFFFFFFFFFFFFFFFFUL) return false;
+            bound += 1;
+        }
+        *valOut = val;
+        *boundOut = bound;
+        *cmpOut = ci;
+        return true;
+    }
+
+    // Range-class chain: `x < K1 -> T1; x < K2 -> T2; ... -> D` with
+    // strictly increasing K. Test i covers [K_{i-1}, K_i); the default
+    // covers [K_last, inf). When K_last is small the whole partition is
+    // enumerable — emit one switch case per value.
+    bool tryConvertRange(IrBlock* H, IrDomTree* dt)
+    {
+        IrValue* x = null;
+        u64 b0 = 0;
+        IrInst* c0 = null;
+        if (!self.matchRangeTest(H, &x, &b0, &c0)) return false;
+
+        u64[64] bounds;
+        IrBlock*[64] tgts;
+        u32 nt = 0;
+        IrBlock** chain = alloc<IrBlock*>((usize)64);
+        u32 nchain = 0;
+        IrBlock* cur = H;
+        u64 curB = b0;
+        IrBlock* dflt = null;
+        bool ok = true;
+
+        while (true)
+        {
+            if (nt >= 64) { ok = false; break; }
+            IrInst* term = cur->insts[cur->ninsts - 1];
+            IrBlock* tB = (IrBlock*)term->ops[1];   // true edge = case
+            IrBlock* fB = (IrBlock*)term->ops[2];
+            if (tB == null || fB == null || tB == fB) { ok = false; break; }
+            u64 prevB = nt == 0 ? 0 : bounds[nt - 1];
+            if (curB <= prevB) { ok = false; break; }   // empty range = dead test
+            bounds[nt] = curB;
+            tgts[nt] = tB;
+            nt++;
+            if (nchain < 64) chain[nchain++] = cur;
+
+            if (fB == H || fB == cur) { ok = false; break; }
+            bool extends = false;
+            IrValue* nv = null; u64 nb2 = 0; IrInst* ncmp = null;
+            if (fB->npreds == 1 && fB->preds != null && fB->preds[0] == cur &&
+                fB->ninsts == 2 &&
+                self.matchRangeTest(fB, &nv, &nb2, &ncmp) &&
+                nv == x && fB->insts[0] == ncmp)
+            {
+                extends = true;
+            }
+            if (!extends)
+            {
+                dflt = fB;
+                break;
+            }
+            cur = fB;
+            curB = nb2;
+        }
+
+        // need >=2 tests (a lone bound check is not a switch) and an
+        // enumerable partition: last bound <= 32 values
+        if (!ok || nt < 2 || dflt == null || bounds[nt - 1] > 32)
+        { dealloc<IrBlock*>(chain); return false; }
+
+        // distinctness: all targets unique and outside chain/H
+        for (u32 i = 0; i < nt && ok; i++)
+        {
+            IrBlock* t = tgts[i];
+            if (t == H || t == dflt) { ok = false; break; }
+            for (u32 j = 0; j < nchain; j++)
+                if (t == chain[j]) { ok = false; break; }
+            if (!ok) break;
+            for (u32 j = i + 1; j < nt; j++)
+                if (tgts[j] == t) { ok = false; break; }
+        }
+        if (dflt == H) ok = false;
+        for (u32 j = 0; j < nchain && ok; j++)
+            if (dflt == chain[j]) ok = false;
+        if (!ok) { dealloc<IrBlock*>(chain); return false; }
+
+        // %x must dominate H (same rule as the eq/ne path)
+        if (x->kind == IrValueKind::Inst)
+        {
+            IrInst* xd = (IrInst*)x;
+            IrBlock* xb = xd->parent;
+            if (xb != null)
+            {
+                for (u32 j = 0; j < nchain; j++)
+                    if (xb == chain[j]) { ok = false; break; }
+                if (xb == H) { }
+                else if (xb != null && !irDomtreeDominates(dt, xb, H)) ok = false;
+            }
+        }
+        if (!ok) { dealloc<IrBlock*>(chain); return false; }
+
+        // materialize one case per value in [0, bounds[nt-1])
+        u32 ncases = (u32)bounds[nt - 1];
+        SwCase* cases = alloc<SwCase>((usize)ncases);
+        for (u32 v = 0; v < ncases; v++)
+        {
+            u32 i = 0;
+            while (i + 1 < nt && (u64)v >= bounds[i]) i++;
+            cases[v].konst = (u64)v;
+            cases[v].target = tgts[i];
+        }
+        bool r = self.emitSwitch(H, dt, x, cases, ncases, dflt, chain, nchain, c0);
+        dealloc<SwCase>(cases);
+        dealloc<IrBlock*>(chain);
+        return r;
+    }
+
+    // ---- emit the switch -------------------------------------------
+    // ops: [val, dfltBlk, (const, blk)*]. cases/dflt/chain must already
+    // be validated by the caller; c0 is H's own test icmp (erased last).
+    bool emitSwitch(IrBlock* H, IrDomTree* dt, IrValue* x,
+                    SwCase* cases, u32 ncases, IrBlock* dflt,
+                    IrBlock** chain, u32 nchain, IrInst* c0)
+    {
         // ---- emit the switch -------------------------------------------
         // ops: [val, dfltBlk, (const, blk)*]
         u32 nops = 2 + ncases * 2;
@@ -209,7 +370,7 @@ pub struct IfSwitchPass
         for (u32 i = 0; i < ncases; i++)
         {
             IrValue* kv = self.ctx->constInt(x->type, cases[i].konst);
-            if (kv == null) { dealloc<IrValue*>(ops); dealloc<SwCase>(cases); dealloc<IrBlock*>(chain); return false; }
+            if (kv == null) { dealloc<IrValue*>(ops); return false; }
             ops[2 + 2 * i] = kv;
             ops[3 + 2 * i] = &cases[i].target->base;
         }
@@ -228,6 +389,7 @@ pub struct IfSwitchPass
         // phi safety: every value a target phi receives over a chain
         // edge must dominate H's terminator — i.e. be defined outside
         // the chain. Checked before we mutate anything.
+        bool ok = true;
         {
             IrBlock*[66] tgts;
             u32 nt = 0;
@@ -272,7 +434,6 @@ pub struct IfSwitchPass
         if (!ok)
         {
             sw->erase();   // never inserted; frees ops + inst
-            dealloc<SwCase>(cases); dealloc<IrBlock*>(chain);
             return false;
         }
 
@@ -357,8 +518,6 @@ pub struct IfSwitchPass
         hterm->erase();
         if (c0 != null) c0->erase();
 
-        dealloc<SwCase>(cases);
-        dealloc<IrBlock*>(chain);
         self.converted++;
         if (gVerbose) eprintln("ifswitch: chain of {} -> switch", ncases);
         return true;
@@ -380,7 +539,8 @@ pub struct IfSwitchPass
             {
                 IrBlock* bb = self.func->blocks[bi];
                 if (bb == null || bb->ninsts == 0) continue;
-                if (self.tryConvert(bb, dt)) { again = true; break; }
+                if (self.tryConvert(bb, dt) || self.tryConvertRange(bb, dt))
+                { again = true; break; }
             }
             if (self.converted == before) break;
             rounds++;

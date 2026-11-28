@@ -37,7 +37,7 @@
 
 import muvm::passes::common { gVerbose };
 import muvm::irOps { IrOpcode, IrICmpPred };
-import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, IrModule };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, IrModule, irTypeEqual };
 import muvm::irBuilder { IrBuilder };
 import muvm::intrinsics { irEnsureIntrinsics };
 import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
@@ -502,6 +502,353 @@ pub struct MemIdiomPass
         return true;
     }
 
+    // memcmp idiom (equality form): a counted loop that loads two
+    // unit-stride arrays and early-exits on the first unequal element
+    // is `memcmp(a, b, n*esz) == 0`. Two exits — normal (all equal)
+    // and early (diff found) — are replaced by a dispatch on the
+    // intrinsic's result. Only int element types: byte equality of
+    // the elements is exactly what memcmp tests (floats could carry
+    // NaN payloads / -0.0 distinctions).
+    //
+    //   header: %iv = phi [0,pre],[%iv1,latch]
+    //           %c  = icmp ult/uge %iv, %n     -> exitEq / continue
+    //   body:   %pa = gep %a, %iv ; %pb = gep %b, %iv
+    //           %wa = load ; %wb = load
+    //           %e  = icmp eq/ne %wa, %wb     -> continue / exitNe
+    //           %iv1 = add %iv, 1 ; br header
+    //
+    // Both exit blocks must be phi-free; every out-of-loop edge must
+    // target one of them.
+    bool tryLoopMemcmp(IrFunc* func, IrLoop* lp)
+    {
+        IrBlock* pre = self.findPreheader(func, lp);
+        if (pre == null) return false;
+
+        IrInst* ivPhi = null;
+        IrInst* ivNext = null;
+        IrInst* cmpA = null;      // bound icmp candidate
+        IrInst* cmpB = null;      // element-eq icmp candidate
+        IrInst* brA = null;
+        IrInst* brB = null;
+        IrInst* loadA = null;
+        IrInst* loadB = null;
+        u32 nGep = 0;
+        u32 nLoad = 0;
+        u32 nCmp = 0;
+        u32 nCond = 0;
+        bool bad = false;
+
+        for (u32 bi = 0; bi < lp->nblocks && !bad; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts && !bad; ii++)
+            {
+                IrInst* inst = b->insts[ii];
+                switch (inst->opcode)
+                {
+                    IrOpcode::Phi => {
+                        if (ivPhi != null || inst->nops != 4) { bad = true; break; }
+                        IrValue* v0 = inst->ops[0];
+                        IrValue* v1 = inst->ops[2];
+                        IrBlock* p0 = (IrBlock*)inst->ops[1];
+                        IrBlock* p1 = (IrBlock*)inst->ops[3];
+                        if (v0 == null || v0->kind != IrValueKind::ConstInt ||
+                            v0->valData != 0) { bad = true; break; }
+                        bool o0 = p0 != null && !self.isInLoop(lp, p0);
+                        bool o1 = p1 != null && !self.isInLoop(lp, p1);
+                        if (o0 == o1) { bad = true; break; }
+                        IrValue* nxt = o0 ? v1 : v0;
+                        IrBlock* inPred = o0 ? p1 : p0;
+                        if (nxt == null || nxt->kind != IrValueKind::Inst ||
+                            inPred == null || !self.isInLoop(lp, inPred)) { bad = true; break; }
+                        IrInst* ni = (IrInst*)nxt;
+                        if (ni->opcode != IrOpcode::Add || ni->nops != 2) { bad = true; break; }
+                        bool okAdd = false;
+                        for (u32 ai = 0; ai < 2; ai++)
+                        {
+                            IrValue* a = ni->ops[ai];
+                            IrValue* c = ni->ops[1 - ai];
+                            if (a == (IrValue*)inst && c != null &&
+                                c->kind == IrValueKind::ConstInt && c->valData == 1)
+                                okAdd = true;
+                        }
+                        if (!okAdd) { bad = true; break; }
+                        ivPhi = inst;
+                        ivNext = ni;
+                    },
+                    IrOpcode::Gep => {
+                        if (inst->nops != 2 || ivPhi == null ||
+                            inst->ops[1] != (IrValue*)ivPhi) { bad = true; break; }
+                        nGep++;
+                    },
+                    IrOpcode::Load => {
+                        if (nLoad >= 2) { bad = true; break; }
+                        if (nLoad == 0) loadA = inst; else loadB = inst;
+                        nLoad++;
+                    },
+                    IrOpcode::Store | IrOpcode::AtomicStore |
+                    IrOpcode::AtomicRmw | IrOpcode::AtomicCmpXchg |
+                    IrOpcode::Fence | IrOpcode::InlineAsm |
+                    IrOpcode::Call => { bad = true; },
+                    IrOpcode::Add => {
+                        if (inst != ivNext) bad = true;
+                    },
+                    IrOpcode::ICmp => {
+                        if (nCmp >= 2) { bad = true; break; }
+                        if (nCmp == 0) cmpA = inst; else cmpB = inst;
+                        nCmp++;
+                    },
+                    IrOpcode::CondBr => {
+                        if (nCond >= 2) { bad = true; break; }
+                        if (nCond == 0) brA = inst; else brB = inst;
+                        nCond++;
+                    },
+                    IrOpcode::Br => {},
+                    IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext |
+                    IrOpcode::Bitcast => {
+                        if (inst->nops < 1 || !self.isInvariant(lp, inst->ops[0])) { bad = true; }
+                    },
+                    else => { bad = true; },
+                }
+            }
+        }
+        if (bad || ivPhi == null || ivNext == null ||
+            nLoad != 2 || nGep != 2 || nCmp != 2 || nCond != 2) return false;
+
+        /* classify the two icmps: bound test uses the iv, element test
+         * uses exactly the two loads */
+        IrInst* boundCmp = null;
+        IrInst* eqCmp = null;
+        for (u32 ci = 0; ci < 2; ci++)
+        {
+            IrInst* c = ci == 0 ? cmpA : cmpB;
+            if (c == null || c->nops != 2) return false;
+            bool isBound = c->ops[0] == (IrValue*)ivPhi &&
+                (c->icmpPred == IrICmpPred::Ult ||
+                 c->icmpPred == IrICmpPred::Uge);
+            bool isEq = (c->icmpPred == IrICmpPred::Eq ||
+                         c->icmpPred == IrICmpPred::Ne) &&
+                ((c->ops[0] == (IrValue*)loadA && c->ops[1] == (IrValue*)loadB) ||
+                 (c->ops[0] == (IrValue*)loadB && c->ops[1] == (IrValue*)loadA));
+            if (isBound && boundCmp == null) boundCmp = c;
+            else if (isEq && eqCmp == null) eqCmp = c;
+            else return false;
+        }
+        if (boundCmp == null || eqCmp == null) return false;
+        IrValue* bound = boundCmp->ops[1];
+        if (!self.isInvariant(lp, bound)) return false;
+
+        /* classify the two condbrs by which cmp feeds them; each must
+         * have exactly one in-loop arm */
+        IrBlock* exitEq = null;
+        IrBlock* exitNe = null;
+        for (u32 bi = 0; bi < 2; bi++)
+        {
+            IrInst* cb = bi == 0 ? brA : brB;
+            if (cb == null || cb->nops != 3) return false;
+            bool isBoundBr = cb->ops[0] == (IrValue*)boundCmp;
+            bool isEqBr = cb->ops[0] == (IrValue*)eqCmp;
+            if (isBoundBr == isEqBr) return false;
+            IrBlock* tT = (IrBlock*)cb->ops[1];
+            IrBlock* tF = (IrBlock*)cb->ops[2];
+            if (tT == null || tF == null) return false;
+            bool tIn = self.isInLoop(lp, tT);
+            bool fIn = self.isInLoop(lp, tF);
+            if (tIn == fIn) return false;
+            IrBlock* outArm = tIn ? tF : tT;
+            if (isBoundBr)
+            {
+                /* continue sense must match the bound pred: ult
+                 * continues on true, uge on false */
+                bool contTrue = boundCmp->icmpPred == IrICmpPred::Ult;
+                if (contTrue != tIn) return false;
+                exitEq = outArm;
+            }
+            else
+            {
+                /* element-equal continues the scan: eq continues on
+                 * true, ne on false; the OTHER arm is the diff exit */
+                bool eqContTrue = eqCmp->icmpPred == IrICmpPred::Eq;
+                if (eqContTrue != tIn) return false;
+                exitNe = outArm;
+            }
+        }
+        if (exitEq == null || exitNe == null || exitEq == exitNe) return false;
+        if (self.isInLoop(lp, exitEq) || self.isInLoop(lp, exitNe)) return false;
+
+        /* every out-of-loop terminator target must be one of the two
+         * exits */
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            IrInst* tm = b->terminator();
+            if (tm == null) continue;
+            for (u32 oi = 0; oi < tm->nops; oi++)
+            {
+                IrValue* op = tm->ops[oi];
+                if (op == null || op->kind != IrValueKind::Block) continue;
+                IrBlock* tb = (IrBlock*)op;
+                if (!self.isInLoop(lp, tb) && tb != exitEq && tb != exitNe)
+                    return false;
+            }
+        }
+
+        /* exit blocks must have no phis */
+        for (u32 e = 0; e < 2; e++)
+        {
+            IrBlock* eb = e == 0 ? exitEq : exitNe;
+            for (u32 ei = 0; ei < eb->ninsts; ei++)
+            {
+                if (eb->insts[ei]->opcode != IrOpcode::Phi) break;
+                return false;
+            }
+        }
+
+        /* no use of a loop-defined value outside the loop */
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* inst = b->insts[ii];
+                IrValue* dv = &inst->base;
+                for (u32 ui = 0; ui < dv->nusers; ui++)
+                {
+                    IrInst* user = dv->users[ui];
+                    if (user == null || user->parent == null) continue;
+                    if (!self.isInLoop(lp, user->parent)) return false;
+                }
+            }
+        }
+
+        /* loads: int elements of equal whole-byte width, each through
+         * an iv-indexed gep with an invariant base and unit stride */
+        IrType* lt = loadA->base.type;
+        if (lt == null || lt->kind != IrTypeKind::Int) return false;
+        if (lt->width == 0 || (lt->width % 8) != 0 || lt->width > 64) return false;
+        u32 elemBytes = (u32)(lt->width / 8);
+        if (!irTypeEqual(loadB->base.type, lt)) return false;
+        IrInst* gepA = null;
+        IrInst* gepB = null;
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* g = b->insts[ii];
+                if (g->opcode != IrOpcode::Gep) continue;
+                if (loadA->ops[0] == (IrValue*)g) gepA = g;
+                if (loadB->ops[0] == (IrValue*)g) gepB = g;
+            }
+        }
+        if (gepA == null || gepB == null || gepA == gepB) return false;
+        if (gepA->ops[1] != (IrValue*)ivPhi ||
+            gepB->ops[1] != (IrValue*)ivPhi) return false;
+        if (self.gepIndexStride(gepA) != elemBytes ||
+            self.gepIndexStride(gepB) != elemBytes) return false;
+        if (!self.isInvariant(lp, gepA->ops[0]) ||
+            !self.isInvariant(lp, gepB->ops[0])) return false;
+
+        /* ---- emit: preheader calls memcmp, dispatches on ==0 ---- */
+        IrFunc* intr = self.mod != null ? self.mod->getFunc("__muvm_intrinsic_memcmp") : null;
+        if (intr == null && self.mod != null)
+        {
+            IrType* ty8 = self.ctx->tyInt(8);
+            IrType* pty8 = self.ctx->tyPtr(ty8);
+            IrType* ty32 = self.ctx->tyInt(32);
+            IrType* ty64 = self.ctx->tyInt(64);
+            IrType* vty = self.ctx->tyVoid();
+            IrType*[3] pts = { pty8, pty8, ty64 };
+            intr = self.ctx->createFunc("__muvm_intrinsic_memcmp", ty32, pts, 3);
+            if (intr != null)
+            {
+                self.mod->addFunc(intr);
+                for (u32 ai = 0; ai < 3; ai++)
+                {
+                    IrValue* av = alloc<IrValue>((usize)1);
+                    *av = IrValue { IrValueKind::Arg, pts[ai],
+                                    self.ctx->nextValueId(), 0, "", null, 0, 0 };
+                    intr->addArg(av);
+                }
+            }
+            irEnsureIntrinsics(self.ctx, self.mod);
+        }
+        if (intr == null) return false;
+
+        IrType* ty64 = self.ctx->tyInt(64);
+        IrType* ty32 = self.ctx->tyInt(32);
+        IrBuilder b = IrBuilder::new(self.ctx);
+        IrInst* preTerm = pre->terminator();
+        b.pos(pre, preTerm);
+
+        IrValue* n64 = bound;
+        if (bound->type != null && bound->type->width < 64)
+            n64 = (IrValue*)b.zext(bound, ty64);
+        else if (bound->type != null && bound->type->width > 64)
+            return false;
+        IrValue* nbytes = n64;
+        if (elemBytes != 1)
+        {
+            IrValue* eb = self.ctx->constInt(ty64, (u64)elemBytes);
+            nbytes = (IrValue*)b.mul(n64, eb);
+        }
+
+        IrValue*[3] args;
+        args[0] = gepA->ops[0];
+        args[1] = gepB->ops[0];
+        args[2] = nbytes;
+        IrInst* call = b.call(&intr->base, args, 3);
+        if (call == null) return false;
+
+        IrValue* zero = self.ctx->constInt(ty32, (u64)0);
+        IrInst* z = b.icmp(IrICmpPred::Eq, &call->base, zero);
+        if (z == null) return false;
+
+        /* retarget preheader terminator: br header -> cond_br z,
+         * exitEq, exitNe (true = all equal) */
+        if (preTerm->ops[0] != null) preTerm->ops[0]->removeUser(preTerm);
+        preTerm->erase();
+        IrValue** co = alloc<IrValue*>((usize)3);
+        co[0] = &z->base;
+        co[1] = (IrValue*)exitEq;
+        co[2] = (IrValue*)exitNe;
+        IrInst* cb = self.ctx->createInst(IrOpcode::CondBr,
+            self.ctx->tyVoid(), co, 3, 0, 0);
+        dealloc<IrValue*>(co);
+        (&z->base)->addUser(cb);
+        ((IrValue*)exitEq)->addUser(cb);
+        ((IrValue*)exitNe)->addUser(cb);
+        pre->addInst(cb);
+        pre->removeSucc(lp->header);
+        lp->header->removePred(pre);
+        pre->addSucc(exitEq);
+        pre->addSucc(exitNe);
+
+        /* drop the stale [0, preheader] pair from the iv phi */
+        for (u32 hi = 0; hi < lp->header->ninsts; hi++)
+        {
+            IrInst* phi = lp->header->insts[hi];
+            if (phi->opcode != IrOpcode::Phi) break;
+            u32 w = 0;
+            for (u32 r = 0; r + 1 < phi->nops; r += 2)
+            {
+                if (phi->ops[r + 1] == (IrValue*)pre)
+                {
+                    if (phi->ops[r] != null) phi->ops[r]->removeUser(phi);
+                    continue;
+                }
+                phi->ops[w] = phi->ops[r];
+                phi->ops[w + 1] = phi->ops[r + 1];
+                w += 2;
+            }
+            phi->nops = w;
+        }
+
+        if (gVerbose) eprintln("memidiom: {} -> memcmp call", func->base.name);
+        self.changed++;
+        return true;
+    }
+
     bool run(IrFunc* func)
     {
         u32 rounds = 0;
@@ -514,6 +861,7 @@ pub struct MemIdiomPass
             {
                 if (self.tryLoop(func, loops[li], false)) { did = true; break; }
                 if (self.tryLoop(func, loops[li], true)) { did = true; break; }
+                if (self.tryLoopMemcmp(func, loops[li])) { did = true; break; }
             }
             irLoopDestroy(loops);
             if (!did) break;

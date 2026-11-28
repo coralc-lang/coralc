@@ -66,6 +66,7 @@ pub struct PrePass
 {
     IrContext* ctx;
     IrDomTree* dt;
+    IrFunc* func;
     bool changed;
 
     PreBucket* buckets;
@@ -78,6 +79,7 @@ pub struct PrePass
     {
         return PrePass {
             .ctx = ctx,
+            .func = null,
             .dt = null,
             .changed = false,
             .buckets = null,
@@ -384,7 +386,17 @@ pub struct PrePass
     // computed it (div/rem by a possibly-zero divisor, fdiv/fsqrt).
     bool isCandidate(IrInst* inst)
     {
-        return muvmIsSpecSafe(inst);
+        if (muvmIsSpecSafe(inst)) return true;
+        // trapping ops join the candidate set too, but only the
+        // fully-anticipated path in transformGroup may move them
+        switch (inst->opcode)
+        {
+            IrOpcode::Load |
+            IrOpcode::SDiv | IrOpcode::UDiv |
+            IrOpcode::SRem | IrOpcode::URem |
+            IrOpcode::FDiv | IrOpcode::FSqrt => { return true; },
+            else => { return false; }
+        }
     }
 
     // -------- dominator helpers --------------------------------------------
@@ -441,6 +453,110 @@ pub struct PrePass
         return true;
     }
 
+    // -------- fully-anticipated loads --------------------------------------
+    // A load is NOT speculate-safe: cloning it into L executes the
+    // access on paths that may never have loaded. It is only sound
+    // when (a) every path out of L computes an equal load anyway
+    // (full anticipation — the fault, if any, was inevitable) and
+    // (b) no may-alias writer sits in the region L dominates, so the
+    // earlier read observes the same memory every member read would.
+
+    u32 blockIndex(IrBlock* b)
+    {
+        for (u32 i = 0; i < self.func->nblocks; i++)
+            if (self.func->blocks[i] == b) return i;
+        return 0xFFFFFFFF;
+    }
+
+    // is `proto` (a Load) anticipated at the end of L? Backward must-
+    // analysis over the CFG: gen(B) = B contains an equal load (every
+    // traversal of a block executes all its insts); antIn(B) = gen(B)
+    // || AND over successors antIn(S); exit blocks anticipate nothing.
+    bool anticipatedEnd(IrBlock* L, IrInst* proto)
+    {
+        u32 nb = self.func->nblocks;
+        if (nb == 0 || nb > 256) return false;
+        bool* gen = alloc<bool>((usize)nb);
+        bool* antIn = alloc<bool>((usize)nb);
+        bool* antEnd = alloc<bool>((usize)nb);
+        for (u32 i = 0; i < nb; i++)
+        {
+            gen[i] = false; antIn[i] = false; antEnd[i] = false;
+            IrBlock* b = self.func->blocks[i];
+            if (b == null) continue;
+            for (u32 j = 0; j < b->ninsts; j++)
+            {
+                IrInst* in = b->insts[j];
+                if (in != null && PrePass::exprEq(proto, in))
+                { gen[i] = true; break; }
+            }
+        }
+        bool chg = true;
+        u32 iters = 0;
+        while (chg && iters < nb + 2)
+        {
+            chg = false;
+            iters++;
+            for (u32 i = nb; i-- > 0; )
+            {
+                IrBlock* b = self.func->blocks[i];
+                bool e = false;
+                if (b != null && b->nsuccs > 0)
+                {
+                    e = true;
+                    for (u32 s = 0; s < b->nsuccs; s++)
+                    {
+                        u32 si = self.blockIndex(b->succs[s]);
+                        if (si == 0xFFFFFFFF || !antIn[si]) { e = false; break; }
+                    }
+                }
+                bool in = gen[i] || e;
+                if (antEnd[i] != e || antIn[i] != in)
+                { antEnd[i] = e; antIn[i] = in; chg = true; }
+            }
+        }
+        u32 li = self.blockIndex(L);
+        bool ok = li != 0xFFFFFFFF && antEnd[li];
+        dealloc<bool>(gen);
+        dealloc<bool>(antIn);
+        dealloc<bool>(antEnd);
+        return ok;
+    }
+
+    bool anticipatedSafe(IrBlock* L, IrInst* proto)
+    {
+        if (!self.anticipatedEnd(L, proto)) return false;
+        // pure trapping ops (sdiv/fdiv/...) carry no memory hazard —
+        // SSA operands are immutable, so anticipation alone suffices.
+        if (proto->opcode != IrOpcode::Load) return true;
+        // loads additionally need a clobber-free dominated region:
+        // no may-alias writer anywhere L dominates (L's own insts all
+        // precede the insertion point, so they are excluded)
+        for (u32 i = 0; i < self.func->nblocks; i++)
+        {
+            IrBlock* b = self.func->blocks[i];
+            if (b == null || b == L) continue;
+            if (!irDomtreeDominates(self.dt, L, b)) continue;
+            for (u32 j = 0; j < b->ninsts; j++)
+            {
+                IrInst* in = b->insts[j];
+                if (in == null) continue;
+                switch (in->opcode)
+                {
+                    IrOpcode::Store |
+                    IrOpcode::AtomicStore |
+                    IrOpcode::AtomicRmw |
+                    IrOpcode::AtomicCmpXchg |
+                    IrOpcode::Fence |
+                    IrOpcode::InlineAsm |
+                    IrOpcode::Call => { return false; },
+                    else => { break; }
+                }
+            }
+        }
+        return true;
+    }
+
     // -------- transform -----------------------------------------------------
     void transformGroup(PreGroup* pg)
     {
@@ -467,6 +583,8 @@ pub struct PrePass
 
         IrInst* proto = pg->mem[0];
         if (!self.operandsAvailable(proto, L)) return;
+        if (!muvmIsSpecSafe(proto) &&
+            !self.anticipatedSafe(L, proto)) return;
 
         // clone the expression into end of L, before the terminator
         IrInst* term = L->insts[L->ninsts - 1];
@@ -502,6 +620,7 @@ pub struct PrePass
     bool run(IrFunc* f)
     {
         if (f == null || f->nblocks == 0) return false;
+        self.func = f;
         self.dt = irDomtreeNew(f);
         if (self.dt == null) return false;
 
