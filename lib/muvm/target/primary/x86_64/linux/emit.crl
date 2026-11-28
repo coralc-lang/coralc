@@ -5,7 +5,7 @@ import muvm::irtypes {
     IrArrayConst, IrStructConst, IrStructType
 };
 import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr, irOpcodeIsAtomic };
-import muvm::irMetadata { funcIsNaked };
+import muvm::irMetadata { funcIsHot, funcIsCold, funcIsNaked };
 import muvm::regalloc::graph { graphAssignNodes };
 import std::string { String };
 import std::mman { alloc, dealloc, copy };
@@ -17,7 +17,7 @@ use muvm::target::primary::x86_64::linux::regs;
 use muvm::target::primary::x86_64::linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::linux::prologue;
 
-use muvm::target::primary::x86_64::linux::core { EmitCtx, VReg, allocaOffOf, allocaSlotFor, argRegPhys, asmSymName, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFree };
+use muvm::target::primary::x86_64::linux::core { EmitCtx, VReg, allocaOffOf, allocaSlotFor, argRegPhys, asmSymName, blockIndexOf, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFree };
 use muvm::target::primary::x86_64::linux::isel_int { iselAbs, iselAlu, iselBitop, iselCast, iselDivRem, iselICmp, iselMinMax, iselMulHi, iselSelect, iselShift };
 use muvm::target::primary::x86_64::linux::isel_mem { iselAlloca, iselExtractValue, iselGep, iselInsertValue, iselLoad, iselStore };
 use muvm::target::primary::x86_64::linux::isel_float { iselFAbs, iselFArith, iselFCast, iselFCmp, iselFma };
@@ -487,6 +487,71 @@ pub void emitArgMoves(EmitCtx* c)
 
 /* ================= function driver ================= */
 
+/* block layout: greedy trace formation so the preferred successor
+ * falls through and skips its jmp. Static heuristics only — no
+ * profile data exists yet:
+ *  - uncond br: its only successor
+ *  - cond br: a lone backward edge wins (loop latch); otherwise the
+ *    false edge (forward conds predict not-taken)
+ *  - switch: the default target (succs[0])
+ * succs order comes from the parser: cond_br [true,false],
+ * switch [default, cases...]. Returns func->blocks indices in emit
+ * order; caller counts non-null blocks for the length. */
+u32* computeBlockOrder(IrFunc* func)
+{
+    u32 n = func->nblocks;
+    u32* order = alloc<u32>((usize)n);
+    i32* pref = alloc<i32>((usize)n);
+    u8* placed = alloc<u8>((usize)n);
+    for (u32 i = 0; i < n; i++) { pref[i] = -1; placed[i] = 0; order[i] = 0; }
+    for (u32 i = 0; i < n; i++)
+    {
+        IrBlock* bb = func->blocks[i];
+        if (bb == null || bb->ninsts == 0) continue;
+        IrInst* term = null;
+        for (u32 k = bb->ninsts; k-- > 0; )
+            if (bb->insts[k] != null) { term = bb->insts[k]; break; }
+        if (term == null) continue;
+        if (term->opcode == IrOpcode::Br && bb->nsuccs >= 1)
+            pref[i] = blockIndexOf(func, bb->succs[0]);
+        else if (term->opcode == IrOpcode::CondBr && bb->nsuccs >= 2)
+        {
+            i32 ti = blockIndexOf(func, bb->succs[0]);
+            i32 fi = blockIndexOf(func, bb->succs[1]);
+            bool tBack = ti >= 0 && ti < (i32)i;
+            bool fBack = fi >= 0 && fi < (i32)i;
+            pref[i] = (tBack && !fBack) ? ti : fi;
+        }
+        else if (term->opcode == IrOpcode::Switch && bb->nsuccs >= 1)
+            pref[i] = blockIndexOf(func, bb->succs[0]);
+    }
+    u32 m = 0;
+    u32 start = 0;
+    while (start < n && func->blocks[start] == null) start++;
+    if (start < n) { order[m++] = start; placed[start] = 1; }
+    while (m < n)
+    {
+        i32 nxt = -1;
+        if (m > 0)
+        {
+            i32 p = pref[order[m - 1]];
+            if (p >= 0 && p < (i32)n && !placed[p] && func->blocks[p] != null)
+                nxt = p;
+        }
+        if (nxt < 0)
+        {
+            for (u32 i = 0; i < n; i++)
+                if (!placed[i] && func->blocks[i] != null) { nxt = (i32)i; break; }
+        }
+        if (nxt < 0) break;
+        order[m++] = (u32)nxt;
+        placed[nxt] = 1;
+    }
+    dealloc<i32>(pref);
+    dealloc<u8>(placed);
+    return order;
+}
+
 pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
 {
     if (func == null || ctx == null) return "";
@@ -744,9 +809,22 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
         ec.out.appendView("\t# isel: naked function needs frame/slots — unsupported, emitting anyway\n");
     }
 
-    /* header + prologue, clang-style layout */
+    /* header + prologue, clang-style layout. Hot/cold functions get
+     * their own sections like the fast backend (`.text.hot.<name>` /
+     * `.text.unlikely.<name>`) so the linker can place them apart. */
     u64 fid = (u64)func->base.id;
-    ec.emitLine("\t.text");
+    if (funcIsHot(func))
+    {
+        ec.emit("\t.section\t.text.hot."); ec.emit(func->base.name);
+        ec.emitLine(", \"ax\", @progbits");
+    }
+    else if (funcIsCold(func))
+    {
+        ec.emit("\t.section\t.text.unlikely."); ec.emit(func->base.name);
+        ec.emitLine(", \"ax\", @progbits");
+    }
+    else
+        ec.emitLine("\t.text");
     ec.emit("\t.globl\t"); ec.emit(func->base.name);
     emitFuncBeginComment(&ec, func->base.name);
     /* GNU as rejects a symbol in .p2align's max-skip operand (clang's
@@ -760,15 +838,20 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
     emitPrologue(&ec);
     emitArgMoves(&ec);
 
-    for (u32 b = 0; b < func->nblocks; b++)
+    /* emit blocks in trace order: the preferred successor of each
+     * block falls through, so its terminator skips the jmp */
+    u32* border = computeBlockOrder(func);
+    u32 nbo = 0;
+    for (u32 i = 0; i < func->nblocks; i++)
+        if (func->blocks[i] != null) nbo++;
+    for (u32 k = 0; k < nbo; k++)
     {
+        u32 b = border[k];
         IrBlock* bb = func->blocks[b];
-        if (bb == null) continue;
-        /* next non-null block falls through — terminators targeting
+        /* next emitted block falls through — terminators targeting
          * it skip their jmp entirely */
         ec.fallBB = null;
-        for (u32 nb2 = b + 1; nb2 < func->nblocks; nb2++)
-            if (func->blocks[nb2] != null) { ec.fallBB = func->blocks[nb2]; break; }
+        if (k + 1 < nbo) ec.fallBB = func->blocks[border[k + 1]];
         ec.emit("# %bb."); ec.emitU64((u64)b); ec.emitLine(":");
         ec.divValid = 0;
         emitBBLabelFor(&ec, &bb->base);
@@ -798,6 +881,7 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
     emitFuncEndComment(&ec);
 
     str result = clangifyAsm(ec.out.asView());
+    dealloc<u32>(border);
     if (ec.vregs != null) dealloc<VReg>(ec.vregs);
     if (ec.allocaVals != null) dealloc<IrValue*>(ec.allocaVals);
     if (ec.allocaOffs != null) dealloc<i32>(ec.allocaOffs);
