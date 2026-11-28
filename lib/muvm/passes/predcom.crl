@@ -25,11 +25,15 @@
 // v1 gates (didAny failure skips the loop):
 //   - natural loop with single latch + single-block preheader ending
 //     `br header`
-//   - a header phi iv stepping exactly +1 (latch incoming add(phi,1))
+//   - header phis stepping by a nonzero constant (latch incoming
+//     add/sub(phi,const))
 //   - store/load geps with identical base value, 2-op form, indices
-//     affine in THE SAME iv phi: idx = A*iv + B (A,B const, A != 0)
-//   - Bs - Bl == A  (load index lags store index by one stride)
-//   - byte delta |A * indexUnit| >= access size (no partial overlap
+//     affine in header IV phis: idx = A*iv + B (A,B const, A != 0)
+//   - matching per-iteration rates A*step and a constant lag K
+//     (1..=8): idx_l(t) == idx_s(t-K) for all t — forwarded through a
+//     K-deep phi shift register with K preheader loads covering
+//     iterations 0..K-1
+//   - byte delta |rate * indexUnit| >= access size (no partial overlap
 //     between consecutive store addresses and the load address)
 //   - store value type == load result type
 //   - store's block dominates the latch (value available on back-edge)
@@ -39,7 +43,7 @@
 //
 // One transform per run(); the pipeline fixpoint re-detects.
 
-import muvm::passes::common { gVerbose, muvmMatchAffine };
+import muvm::passes::common { gVerbose, muvmMatchAffine, muvmGepResultType };
 import muvm::irOps { IrOpcode, IrICmpPred, irOpcodeIsTerminator };
 import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual, FunctionAnalysisCache };
 import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeDominates, irDomtreeFree };
@@ -267,15 +271,17 @@ struct PredComPass
         return muvmMatchAffine(v, iv, A, B);
     }
 
-    // all header phis stepping exactly +1 (up to cap); returns count
-    u32 findUnitIVs(IrLoop* lp, IrInst** out, u32 cap)
+    // all header phis stepping by a nonzero constant (up to cap);
+    // steps[] receives the per-iteration delta (any sign)
+    u32 findSteppedIVs(IrLoop* lp, IrInst** out, i64* steps, u32 cap)
     {
         u32 n = 0;
         for (u32 ii = 0; ii < lp->header->ninsts && n < cap; ii++)
         {
             IrInst* phi = lp->header->insts[ii];
             if (phi->opcode != IrOpcode::Phi) break;
-            bool steps = false;
+            bool hasStep = false;
+            i64 step = 0;
             for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
             {
                 IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
@@ -283,20 +289,32 @@ struct PredComPass
                 IrValue* v = phi->ops[pi];
                 if (v == null || v->kind != IrValueKind::Inst) continue;
                 IrInst* st = (IrInst*)v;
-                if (st->opcode == IrOpcode::Add && st->nops == 2)
+                if (st->nops != 2) continue;
+                bool p0 = st->ops[0] == &phi->base;
+                bool p1 = st->ops[1] == &phi->base;
+                if (!p0 && !p1) continue;
+                IrValue* k = p0 ? st->ops[1] : st->ops[0];
+                if (k == null || k->kind != IrValueKind::ConstInt)
+                    continue;
+                i64 d = (i64)k->valData;
+                if (st->opcode == IrOpcode::Add)
                 {
-                    bool p0 = st->ops[0] == &phi->base;
-                    bool p1 = st->ops[1] == &phi->base;
-                    if (p0 || p1)
-                    {
-                        IrValue* k = p0 ? st->ops[1] : st->ops[0];
-                        if (k != null && k->kind == IrValueKind::ConstInt &&
-                            k->valData == 1)
-                            steps = true;
-                    }
+                    hasStep = true; step = d;
+                }
+                else if (st->opcode == IrOpcode::Sub)
+                {
+                    // phi - k : step = -k (k is ops[1] when p0, or the
+                    // subtrahend position — conservative: only accept
+                    // `sub phi, const` shape)
+                    if (p0) { hasStep = true; step = -d; }
                 }
             }
-            if (steps) out[n++] = phi;
+            if (hasStep && step != 0)
+            {
+                out[n] = phi;
+                steps[n] = step;
+                n++;
+            }
         }
         return n;
     }
@@ -570,7 +588,8 @@ struct PredComPass
         // addr = gep base, idx  (result type = base ptr type)
         IrValue** go = alloc<IrValue*>((usize)2);
         go[0] = base; go[1] = idx;
-        IrInst* gi = self.ctx->createInst(IrOpcode::Gep, base->type, go, 2, 0, 0);
+        IrInst* gi = self.ctx->createInst(IrOpcode::Gep,
+            muvmGepResultType(self.ctx, base->type), go, 2, 0, 0);
         dealloc<IrValue*>(go);
         base->addUser(gi); idx->addUser(gi);
         self.emitIns(dst, gi);
@@ -679,10 +698,12 @@ struct PredComPass
             if (disp == null) return false;
             pre = disp;
         }
-        // all unit (+1) header IVs — store and load may use different
-        // ones as long as their per-iteration coefficients match
+        // all constant-step header IVs — store and load may use
+        // different ones as long as their per-iteration index rates
+        // match
         IrInst*[8] ivl;
-        u32 niv = self.findUnitIVs(lp, ivl, 8);
+        i64[8] ivStep;
+        u32 niv = self.findSteppedIVs(lp, ivl, ivStep, 8);
         if (niv == 0) return false;
         IrValue*[8] ivInitV;
         for (u32 j = 0; j < niv; j++)
@@ -766,34 +787,76 @@ struct PredComPass
                             {
                                 if (!lOk[k]) continue;
                                 i64 Al = lA[k]; i64 Bl = lB[k];
-                                if (Al != sA[j]) continue;
-                                // lag: idx_l(t) == idx_s(t-1) for all t
-                                //   Bl - Bs == Al*(ivs_init - ivl_init - 1)
-                                // same phi or same init value reduces to
-                                // Bs - Bl == Al
-                                bool lagOk = false;
-                                if (ivl[j] == ivl[k] ||
-                                    ivInitV[j] == ivInitV[k])
+                                // per-iteration index rates must agree:
+                                // idx advances by A*step each iteration
+                                i64 sRate = 0;
+                                i64 lRate = 0;
                                 {
-                                    lagOk = (sB[j] - Bl == sA[j]);
+                                    i64 as = sA[j] < 0 ? -sA[j] : sA[j];
+                                    i64 al = Al < 0 ? -Al : Al;
+                                    i64 ss = ivStep[j] < 0 ? -ivStep[j] : ivStep[j];
+                                    i64 sl = ivStep[k] < 0 ? -ivStep[k] : ivStep[k];
+                                    if (as > ((i64)1 << 20) ||
+                                        al > ((i64)1 << 20) ||
+                                        ss > ((i64)1 << 12) ||
+                                        sl > ((i64)1 << 12)) continue;
+                                    sRate = sA[j] * ivStep[j];
+                                    lRate = Al * ivStep[k];
+                                }
+                                if (sRate == 0 || sRate != lRate) continue;
+                                // lag K: idx_l(t) == idx_s(t-K) for all
+                                // t — K iterations of shift register.
+                                // Same phi / same init value:
+                                //   Bs - Bl == rate*K
+                                // Distinct const-inits:
+                                //   Bl - Bs == As*isv - Al*ilv - rate*K
+                                i64 K = 0;
+                                bool lagOk = false;
+                                if (j == k || ivInitV[j] == ivInitV[k])
+                                {
+                                    if (Al != sA[j]) continue;
+                                    i64 d = sB[j] - Bl;
+                                    if (d % sRate == 0)
+                                    {
+                                        i64 q = d / sRate;
+                                        if (q >= 1 && q <= 8)
+                                        {
+                                            K = q;
+                                            lagOk = true;
+                                        }
+                                    }
                                 }
                                 else if (ivInitV[j]->kind == IrValueKind::ConstInt &&
                                          ivInitV[k]->kind == IrValueKind::ConstInt)
                                 {
-                                    // numeric check with overflow guards
                                     i64 isv = (i64)ivInitV[j]->valData;
                                     i64 ilv = (i64)ivInitV[k]->valData;
-                                    i64 diff = isv - ilv - 1;
-                                    i64 ab = Bl < 0 ? -Bl : Bl;
-                                    i64 bb = sB[j] < 0 ? -sB[j] : sB[j];
-                                    i64 ac = Al < 0 ? -Al : Al;
-                                    i64 ad = diff < 0 ? -diff : diff;
-                                    if (ab <= ((i64)1 << 40) &&
-                                        bb <= ((i64)1 << 40) &&
-                                        ac <= ((i64)1 << 20) &&
-                                        ad <= ((i64)1 << 20) &&
-                                        Bl - sB[j] == Al * diff)
-                                        lagOk = true;
+                                    i64 ab = isv < 0 ? -isv : isv;
+                                    i64 bb = ilv < 0 ? -ilv : ilv;
+                                    i64 ac = sB[j] < 0 ? -sB[j] : sB[j];
+                                    i64 bc = Bl < 0 ? -Bl : Bl;
+                                    i64 as = sA[j] < 0 ? -sA[j] : sA[j];
+                                    i64 al = Al < 0 ? -Al : Al;
+                                    if (ab <= ((i64)1 << 20) &&
+                                        bb <= ((i64)1 << 20) &&
+                                        ac <= ((i64)1 << 40) &&
+                                        bc <= ((i64)1 << 40) &&
+                                        as <= ((i64)1 << 20) &&
+                                        al <= ((i64)1 << 20))
+                                    {
+                                        // rate*K = As*isv - Al*ilv + Bs - Bl
+                                        i64 num = sA[j] * isv - Al * ilv +
+                                                  sB[j] - Bl;
+                                        if (num % sRate == 0)
+                                        {
+                                            i64 q = num / sRate;
+                                            if (q >= 1 && q <= 8)
+                                            {
+                                                K = q;
+                                                lagOk = true;
+                                            }
+                                        }
+                                    }
                                 }
                                 if (!lagOk) continue;
 
@@ -801,15 +864,18 @@ struct PredComPass
                                 if (st->ops[0] == null) continue;
                                 if (!irTypeEqual(st->ops[0]->type, ld->base.type)) continue;
 
-                                // overlap guard: byte delta between
-                                // consecutive store/load addrs must
-                                // fully clear the access — with matching
-                                // coefficients the same-iteration delta
-                                // is always Al*unit regardless of IVs
-                                i64 delta = Al * lUnit;
+                                // overlap guard: the load address
+                                // coincides with a store address K
+                                // iterations back; the nearest OTHER
+                                // store is one iteration away, so the
+                                // byte distance between consecutive
+                                // store addresses (|rate*unit|) must
+                                // fully clear the access
+                                i64 delta = lRate * lUnit;
+                                if (delta < 0) delta = -delta;
                                 u32 sz = self.ctx->irTypeSizeOf(ld->base.type);
                                 if (sz == 0) sz = 1;
-                                if (!(delta >= (i64)sz || delta <= -(i64)sz)) continue;
+                                if (delta < (i64)sz) continue;
 
                                 // store must reach the latch (value on back-edge)
                                 if (!irDomtreeDominates(self.dt, st->parent, lp->latch))
@@ -862,10 +928,10 @@ struct PredComPass
                                 }
                                 if (guarded)
                                     return self.applyGuarded(lp, pre, st, ld, lg,
-                                        lBase, ivInitV[k], Al, Bl,
+                                        lBase, ivInitV[k], Al, ivStep[k], Bl, K,
                                         gInv, gPred, gIvLhs, gIterTrue);
                                 return self.apply(lp, pre, st, ld, lg,
-                                    lBase, ivInitV[k], Al, Bl);
+                                    lBase, ivInitV[k], Al, ivStep[k], Bl, K);
                             }
                         }
                     }
@@ -883,7 +949,8 @@ struct PredComPass
     // unreachable whenever the phi value is actually used.
     bool applyGuarded(IrLoop* lp, IrBlock* pre, IrInst* st, IrInst* ld,
                       IrInst* lg, IrValue* base, IrValue* ivInit,
-                      i64 As, i64 Bl, IrValue* inv, IrICmpPred pred,
+                      i64 Al, i64 sl, i64 Bl, i64 K,
+                      IrValue* inv, IrICmpPred pred,
                       bool ivLhs, bool iterOnTrue)
     {
         IrBlock* hdr = lp->header;
@@ -924,51 +991,57 @@ struct PredComPass
             g = &gi->base;
         }
 
-        // 2. preLoad block: first-iteration gep+load, then br merge
+        // 2. preLoad block: K first-iteration gep+load pairs (iteration
+        // u reads pre-loop memory at idx_l(u)), then br merge
         u8[32] nb;
         u32 nn = 0;
         nb[nn++] = 'p'; nb[nn++] = 'c'; nb[nn++] = 'l';
         nn += u64decSmall(self.transformed, nb + nn);
         IrBlock* pl = self.ctx->createBlock(str::fromParts((u8*)nb, (usize)nn));
         self.func->addBlock(pl);
-        IrInst* g0 = self.emitFirstLoad(pl, base, ivInit, As, Bl);
-        if (g0 == null) return false;
-        IrInst* firstLd;
+        IrInst*[8] firstLds;
+        for (u32 u = 0; u < (u32)K; u++)
         {
+            i64 bu = Bl + Al * sl * (i64)u;
+            IrInst* g0 = self.emitFirstLoad(pl, base, ivInit, Al, bu);
+            if (g0 == null) return false;
             IrValue** lo = alloc<IrValue*>((usize)1);
             lo[0] = &g0->base;
-            firstLd = self.ctx->createInst(IrOpcode::Load, ld->base.type,
-                                           lo, 1, 0, 0);
+            IrInst* fl = self.ctx->createInst(IrOpcode::Load, ld->base.type,
+                                              lo, 1, 0, 0);
             dealloc<IrValue*>(lo);
-            (&g0->base)->addUser(firstLd);
-            pl->addInst(firstLd);
+            (&g0->base)->addUser(fl);
+            pl->addInst(fl);
+            firstLds[u] = fl;
         }
 
-        // 3. merge block: phi [firstLd, pl] / [dummy, pre], br header.
-        // Keeping the header at two preds ({merge, latch}) preserves
-        // the single-preheader invariant every other loop pass relies
-        // on — loop_canon would otherwise try to merge two outside
-        // entries carrying different phi values.
+        // 3. merge block: K phis m_u = [firstLd_u, pl] / [dummy, pre],
+        // then br header. Keeping the header at two preds ({merge,
+        // latch}) preserves the single-preheader invariant every other
+        // loop pass relies on — loop_canon would otherwise try to
+        // merge two outside entries carrying different phi values.
         u8[32] mb;
         u32 mn = 0;
         mb[mn++] = 'p'; mb[mn++] = 'c'; mb[mn++] = 'm';
         mn += u64decSmall(self.transformed, mb + mn);
         IrBlock* mg = self.ctx->createBlock(str::fromParts((u8*)mb, (usize)mn));
         self.func->addBlock(mg);
+        IrInst*[8] mphis;
         IrValue* dummy = self.ctx->constInt(ld->base.type, (u64)0);
-        IrInst* phim;
+        for (u32 u = 0; u < (u32)K; u++)
         {
             IrValue** po = alloc<IrValue*>((usize)4);
-            po[0] = &firstLd->base; po[1] = &pl->base;
-            po[2] = dummy;          po[3] = &pre->base;
-            phim = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
-                                        po, 4, 0, 0);
+            po[0] = &firstLds[u]->base; po[1] = &pl->base;
+            po[2] = dummy;               po[3] = &pre->base;
+            IrInst* phim = self.ctx->createInst(IrOpcode::Phi,
+                ld->base.type, po, 4, 0, 0);
             dealloc<IrValue*>(po);
-            (&firstLd->base)->addUser(phim);
+            (&firstLds[u]->base)->addUser(phim);
             (&pl->base)->addUser(phim);
             if (dummy != null) dummy->addUser(phim);
             (&pre->base)->addUser(phim);
             mg->addInst(phim);
+            mphis[u] = phim;
         }
         {
             IrValue** bo = alloc<IrValue*>((usize)1);
@@ -1032,53 +1105,68 @@ struct PredComPass
             }
         }
 
-        // 6. forwarded phi over preds {mg, latch}
+        // 6. header phi chain over preds {mg, latch}: f_j takes
+        // m_{K-j} on the entry edge and f_{j-1} (or the store value
+        // for j=1) on the back-edge
         u32 np = hdr->npreds;
-        IrValue** pops = alloc<IrValue*>((usize)(np * 2));
-        u32 filled = 0;
-        for (u32 pi = 0; pi < np; pi++)
+        IrInst* prev = null;
+        IrInst* fK = null;
+        for (u32 j = 1; j <= (u32)K; j++)
         {
-            IrBlock* pb = hdr->preds[pi];
-            IrValue* vv = null;
-            if (pb == mg) vv = &phim->base;
-            else if (pb == lp->latch) vv = st->ops[0];
-            else { dealloc<IrValue*>(pops); return false; }
-            pops[filled * 2] = vv;
-            pops[filled * 2 + 1] = &pb->base;
-            filled++;
+            IrValue** pops = alloc<IrValue*>((usize)(np * 2));
+            u32 filled = 0;
+            for (u32 pi = 0; pi < np; pi++)
+            {
+                IrBlock* pb = hdr->preds[pi];
+                IrValue* vv = null;
+                if (pb == mg) vv = &mphis[(u32)K - j]->base;
+                else if (pb == lp->latch)
+                    vv = (j == 1) ? st->ops[0] : &prev->base;
+                else { dealloc<IrValue*>(pops); return false; }
+                pops[filled * 2] = vv;
+                pops[filled * 2 + 1] = &pb->base;
+                filled++;
+            }
+            IrInst* ph = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
+                                              pops, filled * 2, 0, 0);
+            dealloc<IrValue*>(pops);
+            for (u32 oi = 0; oi < filled * 2; oi++)
+                if (ph->ops[oi] != null) ph->ops[oi]->addUser(ph);
+            IrInst* anchor = null;
+            for (u32 ii = 0; ii < hdr->ninsts; ii++)
+            {
+                IrInst* x = hdr->ninsts > ii ? hdr->insts[ii] : null;
+                if (x == null || x->opcode != IrOpcode::Phi)
+                {
+                    anchor = x;
+                    break;
+                }
+            }
+            if (anchor != null) hdr->insertBefore(ph, anchor);
+            else hdr->addInst(ph);
+            prev = ph;
+            fK = ph;
         }
-        IrInst* ph = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
-                                          pops, filled * 2, 0, 0);
-        dealloc<IrValue*>(pops);
-        for (u32 oi = 0; oi < filled * 2; oi++)
-            if (ph->ops[oi] != null) ph->ops[oi]->addUser(ph);
-        IrInst* anchor = null;
-        for (u32 ii = 0; ii < hdr->ninsts; ii++)
-        {
-            IrInst* x = hdr->insts[ii];
-            if (x->opcode != IrOpcode::Phi) { anchor = x; break; }
-        }
-        if (anchor != null) hdr->insertBefore(ph, anchor);
-        else hdr->addInst(ph);
 
-        ld->base.replaceAllUses(&ph->base);
+        ld->base.replaceAllUses(&fK->base);
         IrValue* deadLd = &ld->base;
         ld->erase();
         self.scrubDeadMeta(self.func, deadLd);
 
         self.transformed++;
         if (gVerbose)
-            eprintln("predcom: guarded forward @{}", hdr->base.name);
+            eprintln("predcom: guarded forward @{} (lag {})",
+                hdr->base.name, K);
         return true;
     }
 
     bool apply(IrLoop* lp, IrBlock* pre, IrInst* st, IrInst* ld,
                IrInst* lg, IrValue* base, IrValue* ivInit,
-               i64 As, i64 Bl)
+               i64 Al, i64 sl, i64 Bl, i64 K)
     {
         // header must have exactly the two expected preds before we
         // mutate anything (an unexpected third pred would strand the
-        // emitted preheader load)
+        // emitted preheader loads)
         IrBlock* hdr0 = lp->header;
         if (hdr0->npreds != 2) return false;
         bool hasPre = false;
@@ -1090,59 +1178,78 @@ struct PredComPass
         }
         if (!hasPre || !hasLatch) return false;
 
-        // first-iteration value: load at idx = A*init + Bl in preheader
-        IrInst* g0 = self.emitFirstLoad(pre, base, ivInit, As, Bl);
-        if (g0 == null) return false;
-        IrValue** lo = alloc<IrValue*>((usize)1);
-        lo[0] = &g0->base;
-        IrInst* firstLd = self.ctx->createInst(IrOpcode::Load, ld->base.type, lo, 1, 0, 0);
-        dealloc<IrValue*>(lo);
-        (&g0->base)->addUser(firstLd);
-        IrInst* term = pre->insts[pre->ninsts - 1];
-        pre->insertBefore(firstLd, term);
+        // K preheader loads: iteration u < K reads pre-loop memory at
+        // idx_l(u) = Al*(ivInit + sl*u) + Bl
+        IrInst*[8] firstLds;
+        for (u32 u = 0; u < (u32)K; u++)
+        {
+            i64 bu = Bl + Al * sl * (i64)u;
+            IrInst* g = self.emitFirstLoad(pre, base, ivInit, Al, bu);
+            if (g == null) return false;
+            IrValue** lo = alloc<IrValue*>((usize)1);
+            lo[0] = &g->base;
+            IrInst* fl = self.ctx->createInst(IrOpcode::Load, ld->base.type,
+                                              lo, 1, 0, 0);
+            dealloc<IrValue*>(lo);
+            (&g->base)->addUser(fl);
+            IrInst* term = pre->insts[pre->ninsts - 1];
+            pre->insertBefore(fl, term);
+            firstLds[u] = fl;
+        }
 
-        // header phi: [first, pre] + [storeVal, latch] — build pairs in
-        // header->preds order for verifier friendliness
+        // header phi chain (shift register of depth K):
+        //   f_1 = phi [P(K-1), pre], [V,       latch]
+        //   f_j = phi [P(K-j), pre], [f_{j-1}, latch]   j = 2..K
+        // f_K(t) = value stored at virtual iter t-K (or preload P(t)
+        // for t < K) — exactly what the load read.
         IrBlock* hdr = lp->header;
         u32 np = hdr->npreds;
-        IrValue** pops = alloc<IrValue*>((usize)(np * 2));
-        u32 filled = 0;
-        for (u32 pi = 0; pi < np; pi++)
+        IrInst* prev = null;
+        IrInst* fK = null;
+        for (u32 j = 1; j <= (u32)K; j++)
         {
-            IrBlock* pb = hdr->preds[pi];
-            IrValue* vv = null;
-            if (pb == pre) vv = &firstLd->base;
-            else if (pb == lp->latch) vv = st->ops[0];
-            else { dealloc<IrValue*>(pops); return false; }
-            pops[filled * 2] = vv;
-            pops[filled * 2 + 1] = &pb->base;
-            filled++;
+            IrValue** pops = alloc<IrValue*>((usize)(np * 2));
+            u32 filled = 0;
+            for (u32 pi = 0; pi < np; pi++)
+            {
+                IrBlock* pb = hdr->preds[pi];
+                IrValue* vv = null;
+                if (pb == pre) vv = &firstLds[(u32)K - j]->base;
+                else if (pb == lp->latch)
+                    vv = (j == 1) ? st->ops[0] : &prev->base;
+                else { dealloc<IrValue*>(pops); return false; }
+                pops[filled * 2] = vv;
+                pops[filled * 2 + 1] = &pb->base;
+                filled++;
+            }
+            IrInst* ph = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
+                                              pops, filled * 2, 0, 0);
+            dealloc<IrValue*>(pops);
+            for (u32 oi = 0; oi < filled * 2; oi++)
+                if (ph->ops[oi] != null) ph->ops[oi]->addUser(ph);
+            // insert after existing phis (before first non-phi inst)
+            IrInst* anchor = null;
+            for (u32 ii = 0; ii < hdr->ninsts; ii++)
+            {
+                IrInst* x = hdr->insts[ii];
+                if (x->opcode != IrOpcode::Phi) { anchor = x; break; }
+            }
+            if (anchor != null) hdr->insertBefore(ph, anchor);
+            else hdr->addInst(ph);
+            prev = ph;
+            fK = ph;
         }
-        IrInst* ph = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
-                                          pops, filled * 2, 0, 0);
-        dealloc<IrValue*>(pops);
-        for (u32 oi = 0; oi < filled * 2; oi++)
-            if (ph->ops[oi] != null) ph->ops[oi]->addUser(ph);
-        // insert after existing phis (before first non-phi inst)
-        IrInst* anchor = null;
-        for (u32 ii = 0; ii < hdr->ninsts; ii++)
-        {
-            IrInst* x = hdr->insts[ii];
-            if (x->opcode != IrOpcode::Phi) { anchor = x; break; }
-        }
-        if (anchor != null) hdr->insertBefore(ph, anchor);
-        else hdr->addInst(ph);
 
-        // replace all uses of the load with the phi, then delete it
-        ld->base.replaceAllUses(&ph->base);
+        // replace all uses of the load with the deepest phi, delete it
+        ld->base.replaceAllUses(&fK->base);
         IrValue* deadLd = &ld->base;
         ld->erase();
         self.scrubDeadMeta(self.func, deadLd);
 
         self.transformed++;
         if (gVerbose)
-            eprintln("predcom: forwarded store->load across backedge @{}",
-                hdr->base.name);
+            eprintln("predcom: forwarded store->load across backedge @{} (lag {})",
+                hdr->base.name, K);
         return true;
     }
 
