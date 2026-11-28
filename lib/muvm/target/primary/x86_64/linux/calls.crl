@@ -40,10 +40,57 @@ pub void emitIntStackArg(EmitCtx* c, IrValue* av, u32 off)
     c->emit("\tmovq %r10, "); c->emitI64((i64)off); c->emit("(%rsp)\n");
 }
 
+/* phys home of an indirect call target vreg, -1 when not register-
+ * resident (const, symbol, spilled, unmapped) */
+i32 callTargetPhys(EmitCtx* c, IrValue* fv)
+{
+    if (fv == null || !isVRegOperand(fv)) return -1;
+    i32 vid = vmapFind(&c->vmap, fv);
+    if (vid < 0) return -1;
+    return c->vregs[(usize)vid].phys;
+}
+
+/* would writing the ABI arg regs / r10 scratch clobber phys `p`? */
+bool callTargetCollides(i32 p, u8* dstK, u8* dstI, u32 nargs)
+{
+    if (p == (i32)regs::R10) return true;
+    for (u32 i = 0; i < nargs; i++)
+        if (dstK[i] == 0 && (i32)argRegPhys(dstI[i]) == p) return true;
+    return false;
+}
+
+/* stash the indirect target's phys reg into an outgoing slot before
+ * arg setup overwrites it */
+void emitFvStash(EmitCtx* c, i32 phys, u32 off)
+{
+    c->emit("\tmovq "); c->emit(regName((u8)phys)); c->emit(", ");
+    c->emitI64((i64)off); c->emit("(%rsp)\n");
+}
+
+/* load the staged indirect target into r10 (from the stash slot when
+ * its home was clobbered, else straight from its home) */
+void emitIndirectTarget(EmitCtx* c, IrValue* fv, bool fvSlot, u32 fvOff)
+{
+    if (fvSlot)
+    {
+        c->emit("\tmovq "); c->emitI64((i64)fvOff); c->emit("(%rsp), %r10\n");
+        return;
+    }
+    loadToReg(c, fv, regs::SCRATCH_A, 64);
+}
+
 /* move the call result (rax/xmm0) into the dst vreg */
-/* extern callees go through the PLT like gcc/clang (`call sym@PLT`) */
+/* extern callees go through the PLT like gcc/clang (`call sym@PLT`);
+ * indirect targets (fn pointers, loaded values) were staged in r10 by
+ * the caller after all arg moves — r10/r11 are never arg regs. */
 void emitCallTarget(EmitCtx* c, IrValue* fv, str fname)
 {
+    if (fv != null && fv->kind != IrValueKind::Func &&
+        fv->kind != IrValueKind::Global)
+    {
+        c->emit("\tcall *%r10"); c->emitLine("");
+        return;
+    }
     c->emit("\tcall "); c->emit(fname);
     if (fv != null && fv->kind == IrValueKind::Func &&
         ((IrFunc*)fv)->isExtern)
@@ -134,12 +181,14 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
 {
     c->memClear();
     IrValue* fv = inst->nops > 0 ? inst->ops[0] : null;
-    if (fv == null || (fv->kind != IrValueKind::Func && fv->kind != IrValueKind::Global))
+    if (fv == null)
     {
-        c->emit("\t# isel: indirect/unsupported call target\n");
+        c->emit("\t# isel: missing call target\n");
         return;
     }
-    str fname = asmSymName(fv);
+    bool indirect = fv->kind != IrValueKind::Func &&
+                    fv->kind != IrValueKind::Global;
+    str fname = indirect ? str::empty() : asmSymName(fv);
     u32 nargs = inst->nops > 1 ? inst->nops - 1 : 0;
     if (nargs > 32)
     {
@@ -230,12 +279,21 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
         if (!ok || en != dn) direct = false;
         else
         {
-            u32 dSub = nStack * 8;
+            /* indirect callee vreg homed in a phys reg the arg setup
+             * clobbers (r10 scratch or an int arg reg): stash it in an
+             * outgoing slot before args are written, reload into r10
+             * after. Spilled homes (rbp slots) need nothing. */
+            i32 fvPhys = callTargetPhys(c, fv);
+            bool fvSlot = indirect && fvPhys >= 0 &&
+                callTargetCollides(fvPhys, dstK, dstI, nargs);
+            u32 fvOff = nStack * 8;
+            u32 dSub = (nStack + (fvSlot ? 1 : 0)) * 8;
             if (dSub > 0 && (dSub % 16) == 8) dSub += 8;
             if (dSub > 0)
             {
                 c->emit("\tsubq $"); c->emitI64((i64)dSub); c->emit(", %rsp\n");
             }
+            if (fvSlot) emitFvStash(c, fvPhys, fvOff);
             for (u32 i = 0; i < nargs; i++)
                 if (dstK[i] == 2) emitIntStackArg(c, inst->ops[i + 1], (u32)dstI[i] * 8);
             for (u32 oi = 0; oi < dN; oi++)
@@ -251,6 +309,9 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
             }
             else
             {
+                /* indirect target staged last: arg moves may have used
+                 * r10 as scratch, so the callee address goes in only now */
+                if (indirect) emitIndirectTarget(c, fv, fvSlot, fvOff);
                 emitCallTarget(c, fv, fname);
                 if (dSub > 0)
                 {
@@ -267,15 +328,22 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
 
     /* temp slots for reg-class args live above the stack args:
      * stack args occupy rsp+0..nStack*8 (final), temps at
-     * (nStack + t)*8. Total area padded to 16B. */
+     * (nStack + t)*8. Total area padded to 16B. An indirect callee
+     * homed in a phys reg the setup clobbers gets one more slot for
+     * its stash (written before phase 1, which uses r10 as scratch). */
+    i32 fvPhys = callTargetPhys(c, fv);
+    bool fvSlot = indirect && fvPhys >= 0 &&
+        callTargetCollides(fvPhys, dstK, dstI, nargs);
     u32 nTemp = nInt + nXmm;
-    u32 totalSlots = nStack + nTemp;
+    u32 fvOff = (nStack + nTemp) * 8;
+    u32 totalSlots = nStack + nTemp + (fvSlot ? 1 : 0);
     u32 subBytes = totalSlots * 8;
     if (subBytes > 0 && (subBytes % 16) == 8) subBytes += 8;
     if (subBytes > 0)
     {
         c->emit("\tsubq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
     }
+    if (fvSlot) emitFvStash(c, fvPhys, fvOff);
 
     /* phase 1: evaluate every arg into its temp/final slot */
     u32 ti = 0;
@@ -361,8 +429,10 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
     }
     else
     {
+        /* indirect target staged last: arg moves may have used r10 as
+         * scratch, so the callee address goes in only now */
+        if (indirect) emitIndirectTarget(c, fv, fvSlot, fvOff);
         emitCallTarget(c, fv, fname);
-        if (subBytes > 0)
         {
             c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
         }

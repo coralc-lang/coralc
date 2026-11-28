@@ -311,52 +311,163 @@ pub void emitArgIn(EmitCtx* c, IrValue* av, u8 srcK, u8 srcP, i32 srcOff)
     }
 }
 
+/* entry arg moves are a parallel copy: incoming ABI regs (fixed
+ * sources) -> vreg homes (allocated destinations). Homes may alias
+ * other args' incoming regs (swap cycles are legal allocations), so
+ * copies are ordered like phi copies: a copy may emit once no pending
+ * copy still needs its destination as a source. Register cycles are
+ * broken through the scratch regs — r10 (gpr) / xmm15 (xmm) are never
+ * allocatable homes or incoming arg regs, so they are always free. */
 pub void emitArgMoves(EmitCtx* c)
 {
     IrFunc* f = c->func;
+    u32 n = f->nargs;
+    if (n == 0) return;
+    usize an = (usize)n;
+    IrValue** avs = alloc<IrValue*>(an);
+    u8* srcKs = alloc<u8>(an);
+    u8* srcPs = alloc<u8>(an);
+    i32* srcOs = alloc<i32>(an);
+    i32* sTok = alloc<i32>(an);
+    i32* dTok = alloc<i32>(an);
+    u8* done = alloc<u8>(an);
+    u8* mark = alloc<u8>(an);
+    u32* cyc = alloc<u32>(an);
+    u32 m = 0;
     u32 ii = 0;
     u32 xi = 0;
     u32 si = 0;
-    for (u32 a = 0; a < f->nargs; a++)
+    for (u32 a = 0; a < n; a++)
     {
         IrValue* av = f->args[a];
         if (av == null) continue;
         ArgClass cl = classifyArg(av);
+        u8 sk = 2;
+        u8 sp = 0;
+        i32 so = 0;
         if (cl == ArgClass::INTEGER)
         {
-            if (ii < 6)
-            {
-                emitArgIn(c, av, 0, argRegPhys((u8)ii), 0);
-                ii++;
-            }
-            else
-            {
-                i32 off = 16 + 8 * (i32)si;
-                emitArgIn(c, av, 2, 0, off);
-                si++;
-            }
+            if (ii < 6) { sk = 0; sp = argRegPhys((u8)ii); ii++; }
+            else { so = 16 + 8 * (i32)si; si++; }
         }
         else if (cl == ArgClass::SSE)
         {
-            if (xi < 8)
+            if (xi < 8) { sk = 1; sp = (u8)xi; xi++; }
+            else { so = 16 + 8 * (i32)si; si++; }
+        }
+        else { so = 16 + 8 * (i32)si; si++; }
+        avs[m] = av; srcKs[m] = sk; srcPs[m] = sp; srcOs[m] = so;
+        u32 vid = c->vregFor(av);
+        VReg* r = &c->vregs[(usize)vid];
+        /* src token: gpr phys / 0x100+xmm idx / -1 = memory (unclobberable) */
+        i32 st = -1;
+        if (sk == 0) st = (i32)sp;
+        else if (sk == 1) st = 0x100 + (i32)sp;
+        /* dst token mirrors emitArgIn's effective write target */
+        i32 dt = -1;
+        if (r->phys >= 0)
+        {
+            if (sk == 0 && r->klass != 1) dt = (i32)r->phys;
+            else if (sk == 1 && r->klass == 1) dt = 0x100 + (i32)r->phys;
+            else if (sk == 2 && r->klass != 1) dt = (i32)r->phys;
+        }
+        sTok[m] = st; dTok[m] = dt; done[m] = 0; mark[m] = 0; m++;
+    }
+    u32 rem = m;
+    while (rem > 0)
+    {
+        bool prog = false;
+        for (u32 i = 0; i < m; i++)
+        {
+            if (done[i]) continue;
+            bool blocked = false;
+            if (dTok[i] >= 0)
             {
-                emitArgIn(c, av, 1, (u8)xi, 0);
-                xi++;
+                for (u32 j = 0; j < m; j++)
+                    if (!done[j] && j != i && sTok[j] == dTok[i])
+                    { blocked = true; break; }
             }
-            else
+            if (!blocked)
             {
-                i32 off = 16 + 8 * (i32)si;
-                emitArgIn(c, av, 2, 0, off);
-                si++;
+                emitArgIn(c, avs[i], srcKs[i], srcPs[i], srcOs[i]);
+                done[i] = 1; rem--; prog = true;
             }
+        }
+        if (prog) continue;
+        /* deadlock: follow wait edges (x waits for the copy whose src
+         * is x's dst) until a node repeats — the repeated suffix is
+         * the register cycle to break via the scratch reg */
+        u32 start = m;
+        for (u32 i = 0; i < m; i++)
+            if (!done[i]) { start = i; break; }
+        u32 kc = 0;
+        u32 cur = start;
+        u32 repPos = m;
+        while (true)
+        {
+            if (mark[cur] != 0)
+            {
+                for (u32 t = 0; t < kc; t++)
+                    if (cyc[t] == cur) { repPos = t; break; }
+                break;
+            }
+            mark[cur] = 1;
+            cyc[kc++] = cur;
+            u32 nxt = m;
+            for (u32 j = 0; j < m; j++)
+                if (!done[j] && sTok[j] == dTok[cur]) { nxt = j; break; }
+            if (nxt == m) { repPos = m; break; }
+            cur = nxt;
+        }
+        if (repPos == m || repPos >= kc)
+        {
+            /* no cycle found (shouldn't happen) — force-emit first
+             * pending copy to guarantee progress */
+            for (u32 i = 0; i < m; i++)
+                if (!done[i])
+                {
+                    emitArgIn(c, avs[i], srcKs[i], srcPs[i], srcOs[i]);
+                    done[i] = 1; rem--;
+                    break;
+                }
+            continue;
+        }
+        /* cycle members: cyc[repPos..kc-1] in wait order — each waits
+         * for the next; last waits for first. Save first's src, emit
+         * members kc-1 .. repPos+1 (reverse), finish first via scratch */
+        u32 iFirst = cyc[repPos];
+        bool xmmCyc = sTok[iFirst] >= 0x100;
+        /* save first source -> scratch */
+        if (xmmCyc)
+        {
+            c->emit("\tmovaps "); emitXmmReg(c, (u8)srcPs[iFirst]);
+            c->emit(", "); emitXmmReg(c, regs::XMM15); c->emitLine("");
         }
         else
         {
-            i32 off = 16 + 8 * (i32)si;
-            emitArgIn(c, av, 2, 0, off);
-            si++;
+            c->emit("\tmovq "); c->emit(regForWidth(srcPs[iFirst], 64));
+            c->emit(", %r10\n");
         }
+        for (u32 t = kc; t-- > repPos + 1; )
+        {
+            u32 idx = cyc[t];
+            emitArgIn(c, avs[idx], srcKs[idx], srcPs[idx], srcOs[idx]);
+            done[idx] = 1; rem--;
+        }
+        /* finish first: scratch -> its home, at the arg's width */
+        if (xmmCyc)
+            emitArgIn(c, avs[iFirst], 1, regs::XMM15, 0);
+        else
+            emitArgIn(c, avs[iFirst], 0, regs::R10, 0);
+        done[iFirst] = 1; rem--;
+        /* clear marks for next deadlock */
+        for (u32 i = 0; i < m; i++) mark[i] = 0;
     }
+    dealloc<IrValue*>(avs);
+    dealloc<u8>(srcKs); dealloc<u8>(srcPs); dealloc<i32>(srcOs);
+    dealloc<i32>(sTok); dealloc<i32>(dTok);
+    dealloc<u8>(done); dealloc<u8>(mark);
+    dealloc<u32>(cyc);
 }
 
 

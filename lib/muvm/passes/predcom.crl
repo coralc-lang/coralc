@@ -45,7 +45,8 @@ import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind,
 import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeDominates, irDomtreeFree };
 import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
 import muvm::passes::alias_analysis { AliasAnalysis };
-import muvm::irMetadata { callMayWriteMemory };
+import muvm::irMetadata { callMayWriteMemory, getInstMetadata, find,
+                          MetadataSet, MetadataEntry, MetadataValueKind };
 import std::mman { alloc, dealloc };
 import std::ios { eprintln };
 
@@ -161,6 +162,105 @@ struct PredComPass
         return 1;
     }
 
+    // versioned (lvf) loops enter through a cond_br dispatch block,
+    // not an unconditional preheader. When the header has exactly one
+    // outside pred and that pred's terminator is a cond_br naming the
+    // header on exactly one edge, return it plus the target slot.
+    IrBlock* findDispatch(IrLoop* lp, u32* idxOut)
+    {
+        IrBlock* hdr = lp->header;
+        if (hdr == null) return null;
+        IrBlock* disp = null;
+        u32 nout = 0;
+        u32 idx = 0;
+        for (u32 pi = 0; pi < hdr->npreds; pi++)
+        {
+            IrBlock* p = hdr->preds[pi];
+            if (p == null || self.inLoop(lp, p)) continue;
+            nout++;
+            disp = p;
+            if (p->ninsts == 0) return null;
+            IrInst* t = p->insts[p->ninsts - 1];
+            if (t == null || t->opcode != IrOpcode::CondBr || t->nops < 3)
+                return null;
+            bool t1 = (IrBlock*)t->ops[1] == hdr;
+            bool t2 = (IrBlock*)t->ops[2] == hdr;
+            if (t1 == t2) return null;
+            idx = t1 ? 1 : 2;
+        }
+        if (nout != 1 || disp == null) return null;
+        *idxOut = idx;
+        return disp;
+    }
+
+    // split the dispatch edge disp -[idx]-> hdr into disp -> f -> hdr,
+    // returning f (a proper unconditional-preheader shape). Header phi
+    // (v, disp) pairs become (v, f); v dominated disp's terminator so
+    // it dominates f.
+    IrBlock* splitDispatchEdge(IrLoop* lp, IrBlock* disp, u32 idx)
+    {
+        IrBlock* hdr = lp->header;
+        u8[16] nb;
+        u32 nn = 0;
+        nb[nn++] = 'p'; nb[nn++] = 'c'; nb[nn++] = 'd';
+        nn += u64decSmall(self.transformed, nb + nn);
+        IrBlock* f = self.ctx->createBlock(str::fromParts((u8*)nb, (usize)nn));
+        self.func->addBlock(f);
+        // retarget the dispatch terminator's hdr operand to f
+        IrInst* t = disp->insts[disp->ninsts - 1];
+        IrValue* oldT = t->ops[idx];
+        IrValue* newT = &f->base;
+        oldT->removeUser(t);
+        t->ops[idx] = newT;
+        newT->addUser(t);
+        disp->removeSucc(hdr);
+        hdr->removePred(disp);
+        disp->addSucc(f);          // f.preds += disp
+        // succs must stay in terminator-arm order: ops[1]=then, ops[2]
+        // =else. removeSucc+addSucc appended f last, so swap when the
+        // two targets are simply inverted (same edge set, preds
+        // unchanged).
+        if (disp->nsuccs == 2)
+        {
+            IrBlock* want0 = (IrBlock*)t->ops[1];
+            IrBlock* want1 = (IrBlock*)t->ops[2];
+            if (disp->succs[0] == want1 && disp->succs[1] == want0 &&
+                want0 != want1)
+            {
+                IrBlock* tmp = disp->succs[0];
+                disp->succs[0] = disp->succs[1];
+                disp->succs[1] = tmp;
+            }
+        }
+        // f: br hdr
+        {
+            IrValue** bo = alloc<IrValue*>((usize)1);
+            bo[0] = &hdr->base;
+            IrInst* br = self.ctx->createInst(IrOpcode::Br,
+                self.ctx->tyVoid(), bo, 1, 0, 0);
+            dealloc<IrValue*>(bo);
+            (&hdr->base)->addUser(br);
+            f->addInst(br);
+        }
+        f->addSucc(hdr);            // hdr.preds += f
+        // header phis: rename (v, disp) -> (v, f)
+        for (u32 ii = 0; ii < hdr->ninsts; ii++)
+        {
+            IrInst* x = hdr->insts[ii];
+            if (x->opcode != IrOpcode::Phi) break;
+            for (u32 pi = 1; pi < x->nops; pi += 2)
+            {
+                if (x->ops[pi] == &disp->base)
+                {
+                    x->ops[pi]->removeUser(x);
+                    x->ops[pi] = &f->base;
+                    (&f->base)->addUser(x);
+                }
+            }
+        }
+        return f;
+    }
+
     // is `v` an affine expr A*iv + B in phi `iv`? (shared impl)
     bool matchAffine(IrValue* v, IrValue* iv, i64* A, i64* B)
     {
@@ -266,9 +366,121 @@ struct PredComPass
                i->opcode == IrOpcode::Call;
     }
 
+    // loop-versioning channel: an `lvf`-named header carries !lv.xaK/
+    // !lv.xbK metadata naming the two access insts of each pair the
+    // runtime checks proved disjoint. When the writer and the forwarded
+    // load are exactly such a pair, disjointness is guaranteed on this
+    // path — same role as LLVM's versioned alias predicates.
+    bool versionedPairCovers(IrLoop* lp, IrInst* w, IrInst* ld)
+    {
+        IrBlock* h = lp->header;
+        if (h == null || h->base.name.isEmpty() || h->ninsts == 0)
+            return false;
+        str hn = h->base.name;
+        if (hn.len < 3 || hn.ptr[0] != 'l' || hn.ptr[1] != 'v' ||
+            hn.ptr[2] != 'f') return false;
+        MetadataSet* md = getInstMetadata(h->insts[0]);
+        if (md == null) return false;
+        MetadataEntry* ne = find(md, "lv.n");
+        if (ne == null || ne->value.vkind != MetadataValueKind::Int)
+            return false;
+        u64 np = (u64)ne->value.intVal;
+        if (np > 8) np = 8;
+        // metadata records the two accesses' ADDRESS values — an
+        // identical addr value means an identical address sequence,
+        // so the proven-disjoint pair covers this writer/load pair
+        IrValue* wAddr = w->nops >= 2 ? w->ops[1] : null;
+        IrValue* lAddr = ld->nops >= 1 ? ld->ops[0] : null;
+        if (wAddr == null || lAddr == null) return false;
+        for (u64 i = 0; i < np; i++)
+        {
+            u8[8] kb;
+            u32 n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
+            kb[n++] = 'x'; kb[n++] = 'a'; kb[n++] = (u8)('0' + i);
+            MetadataEntry* ea = find(md, str::fromParts((u8*)kb, (usize)n));
+            n = 0;
+            kb[n++] = 'l'; kb[n++] = 'v'; kb[n++] = '.';
+            kb[n++] = 'x'; kb[n++] = 'b'; kb[n++] = (u8)('0' + i);
+            MetadataEntry* eb = find(md, str::fromParts((u8*)kb, (usize)n));
+            if (ea == null || eb == null) continue;
+            if (ea->value.vkind != MetadataValueKind::IRValue ||
+                eb->value.vkind != MetadataValueKind::IRValue) continue;
+            IrValue* xa = ea->value.irVal;
+            IrValue* xb = eb->value.irVal;
+            if ((xa == wAddr && xb == lAddr) ||
+                (xa == lAddr && xb == wAddr))
+                return true;
+        }
+        return false;
+    }
+
+    // drop metadata entries referencing a just-erased value —
+    // loopver's !lv.xa/!lv.xb record access insts and would dangle
+    // once the forwarded load is removed
+    void scrubDeadMeta(IrFunc* fn, IrValue* dead)
+    {
+        if (fn == null || dead == null) return;
+        for (u32 bi = 0; bi < fn->nblocks; bi++)
+        {
+            IrBlock* b = fn->blocks[bi];
+            if (b == null) continue;
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* x = b->insts[ii];
+                if (x == null) continue;
+                MetadataSet* md = getInstMetadata(x);
+                if (md == null) continue;
+                for (u32 ei = md->numEntries; ei > 0; ei--)
+                {
+                    MetadataEntry* e = &md->entries[ei - 1];
+                    if (e->value.vkind == MetadataValueKind::IRValue &&
+                        e->value.irVal == dead)
+                    {
+                        md->entries[ei - 1] = md->entries[md->numEntries - 1];
+                        md->numEntries--;
+                    }
+                }
+            }
+        }
+    }
+
+    // !lv.xa/!lv.xb entries name loop-local access insts — later
+    // passes (ivsr_late) erase those insts and leave the metadata
+    // dangling, which breaks mir reparse. They are only consumable by
+    // predcom itself within the same round, so strip them when the
+    // pass finishes.
+    void stripLvAccessMeta(IrFunc* fn)
+    {
+        if (fn == null) return;
+        for (u32 bi = 0; bi < fn->nblocks; bi++)
+        {
+            IrBlock* b = fn->blocks[bi];
+            if (b == null) continue;
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* x = b->insts[ii];
+                if (x == null) continue;
+                MetadataSet* md = getInstMetadata(x);
+                if (md == null) continue;
+                for (u32 ei = md->numEntries; ei > 0; ei--)
+                {
+                    str k = md->entries[ei - 1].key;
+                    if (k.len >= 4 && k.ptr[0] == 'l' && k.ptr[1] == 'v' &&
+                        k.ptr[2] == '.' && k.ptr[3] == 'x')
+                    {
+                        md->entries[ei - 1] =
+                            md->entries[md->numEntries - 1];
+                        md->numEntries--;
+                    }
+                }
+            }
+        }
+    }
+
     // every memory writer in the loop other than `skip` must be
     // proven unable to clobber `loadAddr`
-    bool noClobber(IrLoop* lp, IrInst* skip, IrValue* loadAddr)
+    bool noClobber(IrLoop* lp, IrInst* skip, IrInst* ld, IrValue* loadAddr)
     {
         for (u32 bi = 0; bi < lp->nblocks; bi++)
         {
@@ -294,7 +506,9 @@ struct PredComPass
                 // Store / AtomicStore: addr is ops[1]
                 if (w->nops >= 2)
                 {
-                    if (!self.aa->isNoAlias(w->ops[1], loadAddr)) return false;
+                    if (!self.aa->isNoAlias(w->ops[1], loadAddr) &&
+                        !self.versionedPairCovers(lp, w, ld))
+                        return false;
                 }
                 else return false;
             }
@@ -455,7 +669,16 @@ struct PredComPass
     {
         if (lp == null || lp->header == null || lp->latch == null) return false;
         IrBlock* pre = self.findPreheader(lp);
-        if (pre == null) return false;
+        IrBlock* disp = null;
+        u32 dispIdx = 0;
+        if (pre == null)
+        {
+            // lvf fast path: entered via a cond_br dispatch — split
+            // that edge into a real preheader at apply time
+            disp = self.findDispatch(lp, &dispIdx);
+            if (disp == null) return false;
+            pre = disp;
+        }
         // all unit (+1) header IVs — store and load may use different
         // ones as long as their per-iteration coefficients match
         IrInst*[8] ivl;
@@ -593,7 +816,7 @@ struct PredComPass
                                     continue;
 
                                 // no clobber between store(k-1) and load(k)
-                                if (!self.noClobber(lp, st, lAddr)) continue;
+                                if (!self.noClobber(lp, st, ld, lAddr)) continue;
 
                                 // the preheader first-load must not
                                 // speculate: either the original load
@@ -630,6 +853,13 @@ struct PredComPass
                                 if (!self.dominatesPre(ivInitV[k], pre)) continue;
                                 if (!self.dominatesPre(lBase, pre)) continue;
 
+                                if (disp != null)
+                                {
+                                    IrBlock* f = self.splitDispatchEdge(
+                                        lp, disp, dispIdx);
+                                    if (f == null) return false;
+                                    pre = f;
+                                }
                                 if (guarded)
                                     return self.applyGuarded(lp, pre, st, ld, lg,
                                         lBase, ivInitV[k], Al, Bl,
@@ -832,7 +1062,9 @@ struct PredComPass
         else hdr->addInst(ph);
 
         ld->base.replaceAllUses(&ph->base);
+        IrValue* deadLd = &ld->base;
         ld->erase();
+        self.scrubDeadMeta(self.func, deadLd);
 
         self.transformed++;
         if (gVerbose)
@@ -903,7 +1135,9 @@ struct PredComPass
 
         // replace all uses of the load with the phi, then delete it
         ld->base.replaceAllUses(&ph->base);
+        IrValue* deadLd = &ld->base;
         ld->erase();
+        self.scrubDeadMeta(self.func, deadLd);
 
         self.transformed++;
         if (gVerbose)
@@ -954,6 +1188,7 @@ struct PredComPass
         }
         if (self.dt != null) { irDomtreeFree(self.dt); self.dt = null; }
         if (self.ownAA && self.aa != null) self.aa->deinit();
+        self.stripLvAccessMeta(self.func);
         if (gVerbose && self.transformed > 0)
             eprintln("predcom: {} forward(s)", self.transformed);
         return didAny;
