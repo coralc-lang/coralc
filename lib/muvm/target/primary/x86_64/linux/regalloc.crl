@@ -122,13 +122,27 @@ pub void runRegAlloc(EmitCtx* ctx)
     u32* defPos = alloc<u32>((usize)n);
     u32* lastUse = alloc<u32>((usize)n);
     i32* preferSet = alloc<i32>((usize)n);
+    u32* nuses = alloc<u32>((usize)n);
+    /* ABI phys reg a vreg would like to occupy: set when its use is
+     * an integer call arg (call-arg coalescing, applied post-color) */
+    i32* argT = alloc<i32>((usize)n);
+    /* same for a vreg whose only use is a scalar ret value -> rax */
+    i32* retT = alloc<i32>((usize)n);
     /* positions of call instructions — values live across them must
      * not sit in caller-saved regs */
     u32* callPos = alloc<u32>((usize)nb * 8 + 16);
     u8* callB = alloc<u8>((usize)nb * 8 + 16);
+    /* positions of rax:rdx-clobbering insts (div/rem/mulhi) — a
+     * call-arg vreg remapped into rdx must not span one */
+    u32* rdxPos = alloc<u32>((usize)nb * 8 + 16);
     u32 ncall = 0;
+    u32 nrdx = 0;
     bool fnAsmB = false;
-    for (u32 i = 0; i < n; i++) { defPos[i] = 0xFFFFFFFFu; lastUse[i] = 0xFFFFFFFFu; preferSet[i] = -1; }
+    for (u32 i = 0; i < n; i++)
+    {
+        defPos[i] = 0xFFFFFFFFu; lastUse[i] = 0xFFFFFFFFu;
+        preferSet[i] = -1; nuses[i] = 0; argT[i] = -1; retT[i] = -1;
+    }
 
     u32 pos = 0;
     for (u32 b = 0; b < nb; b++)
@@ -155,12 +169,67 @@ pub void runRegAlloc(EmitCtx* ctx)
                 callB[ncall] = clobB;
                 ncall++;
             }
+            if ((inst->opcode == IrOpcode::UDiv || inst->opcode == IrOpcode::SDiv ||
+                 inst->opcode == IrOpcode::URem || inst->opcode == IrOpcode::SRem ||
+                 inst->opcode == IrOpcode::MulHi || inst->opcode == IrOpcode::SMulHi) &&
+                nrdx < nb * 8 + 16)
+                rdxPos[nrdx++] = pos;
+            /* call-arg coalescing: remember which ABI reg each integer
+             * register-arg operand would prefer (validated post-color
+             * by nuses==1 + adjacency + rdx-span checks) */
+            if (inst->opcode == IrOpcode::Call && inst->nops > 1)
+            {
+                u32 cInt = 0;
+                u32 cXmm = 0;
+                u32 cStack = 0;
+                for (u32 k = 1; k < inst->nops; k++)
+                {
+                    IrValue* av = inst->ops[k];
+                    ArgClass cl = classifyArg(av);
+                    if (cl == ArgClass::INTEGER)
+                    {
+                        if (cInt < INT_ARG_REGS)
+                        {
+                            if (isVRegOperand(av))
+                            {
+                                i32 avid = vmapFind(&ctx->vmap, av);
+                                if (avid >= 0 && (u32)avid < n)
+                                    argT[(u32)avid] = (i32)regs::ARG_REG_LIST[cInt];
+                            }
+                            cInt++;
+                        }
+                        else cStack++;
+                    }
+                    else if (cl == ArgClass::SSE)
+                    {
+                        if (cXmm < SSE_ARG_REGS) cXmm++; else cStack++;
+                    }
+                    else cStack++;
+                }
+            }
+            /* ret-value coalescing: a scalar gpr return used once can
+             * live in rax so both the def and iselRet's loadToReg are
+             * no-ops. Floats/aggregates/pairs stay on their own path. */
+            if (inst->opcode == IrOpcode::Ret && inst->nops > 0)
+            {
+                IrValue* rv = inst->ops[0];
+                if (isVRegOperand(rv) && rv->type != null &&
+                    (rv->type->kind == IrTypeKind::Int ||
+                     rv->type->kind == IrTypeKind::Ptr) &&
+                    rv->type->width <= 64)
+                {
+                    i32 rvid = vmapFind(&ctx->vmap, rv);
+                    if (rvid >= 0 && (u32)rvid < n)
+                        retT[(u32)rvid] = (i32)regs::RAX;
+                }
+            }
             for (u32 k = 0; k < inst->nops; k++)
             {
                 IrValue* ov = inst->ops[k];
                 if (!isVRegOperand(ov)) continue;
                 i32 vid = vmapFind(&ctx->vmap, ov);
                 if (vid < 0 || (u32)vid >= n) continue;
+                nuses[(u32)vid]++;
                 u32 v = (u32)vid;
                 u64 m = (u64)1 << (u64)(v & 63);
                 usize w = (usize)v >> 6;
@@ -416,6 +485,58 @@ pub void runRegAlloc(EmitCtx* ctx)
                      null,
                      physOut, slotOut);
 
+    /* call-arg coalescing: a vreg whose ONLY use is integer reg-arg k
+     * of a call can be homed directly in that ABI reg — the arg move
+     * becomes a no-op and defs (load/add/...) write it in place.
+     * Safety:
+     *  - klass 0 (gpr, caller-saved class): values live across a
+     *    call/asm/atomic/gc were forced to klass 3 -> callee-saved
+     *    phys, so a caller-saved color proves nothing clobbers the
+     *    arg regs between def and use.
+     *  - no interference-neighbor may already own the target color
+     *    (covers phi-copy dsts, co-args, and every simultaneously
+     *    live value — adjacency is the same relation coloring used).
+     *  - target rdx: div/rem/mulhi write rax:rdx without preserving
+     *    it, so no such inst may sit strictly between def and use.
+     *  - shifts preserve rcx via push/pop; calls are covered above. */
+    for (u32 v = 0; v < n; v++)
+    {
+        i32 tgt = argT[v] >= 0 ? argT[v] : retT[v];
+        if (tgt < 0 || nuses[v] != 1 || klass[v] != 0) continue;
+        /* def-less vregs are function args: emitArgMoves does plain
+         * sequential movs with no cycle resolution, so remapping one
+         * into a different ABI reg could swap two entry moves into a
+         * cycle. Only remap values with a real defining inst. */
+        if (defPos[v] == 0xFFFFFFFFu) continue;
+        i32 cur = physOut[v];
+        if (cur < 0 || cur == tgt || regs::regIsCalleeSaved((u8)cur)) continue;
+        bool conf = false;
+        u64* row = &adj[(usize)v * (usize)words];
+        for (u32 w = 0; w < words && !conf; w++)
+        {
+            u64 bits = row[w];
+            while (bits != 0)
+            {
+                u32 bit = 0; u64 t = bits;
+                while ((t & 1) == 0) { t >>= 1; bit++; }
+                bits &= bits - 1;
+                u32 u = (w << 6) + bit;
+                if (u < n && physOut[u] == tgt) { conf = true; break; }
+            }
+        }
+        if (conf) continue;
+        if (tgt == (i32)regs::RDX || tgt == (i32)regs::RAX)
+        {
+            /* div/rem/mulhi write rax:rdx without preserving either */
+            u32 lo = defPos[v] + 1;
+            u32 hi = lastUse[v];
+            for (u32 di = 0; di < nrdx; di++)
+                if (rdxPos[di] >= lo && rdxPos[di] < hi) { conf = true; break; }
+            if (conf) continue;
+        }
+        physOut[v] = tgt;
+    }
+
     for (u32 v = 0; v < n; v++)
     {
         ctx->vregs[v].phys = physOut[v];
@@ -473,6 +594,7 @@ pub void runRegAlloc(EmitCtx* ctx)
     dealloc<u64>(useB); dealloc<u64>(defB);
     dealloc<u64>(liveIn); dealloc<u64>(liveOut);
     dealloc<u32>(defPos); dealloc<u32>(lastUse); dealloc<u32>(callPos);
-    dealloc<u8>(callB);
+    dealloc<u8>(callB); dealloc<u32>(nuses); dealloc<i32>(argT);
+    dealloc<i32>(retT); dealloc<u32>(rdxPos);
 }
 
