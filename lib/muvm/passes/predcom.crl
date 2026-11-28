@@ -1,0 +1,548 @@
+#[[no_drop_all]]
+// Predictive commoning — store-to-load forwarding across the back-edge
+// (LLVM LoopLoadElimination / GCC tree_ssa_predcom mem subset).
+//
+// Pattern (canonical `a[i] = f(..); x = a[i-1]` shape):
+//
+//   loop:
+//     ..
+//     store V, gep B, idxS        ; idxS = A*iv + Bs
+//     ..
+//     %x = load gep B, idxL       ; idxL = A*iv + Bl, Bl = Bs - A
+//
+// At iteration k the load reads exactly what the store wrote at
+// iteration k-1 (same base, index shifted by one stride). Rewrite:
+//
+//   preheader: first = load gep B, A*ivInit + Bl    (iter-0 value)
+//   header:    %pv = phi [first, pre], [V, latch]
+//   ..         %x uses -> %pv ; load deleted
+//
+// Correctness argument: with no may-alias clobber between the store
+// and the next iteration's load, memory[AL(k)] at L's program point
+// is precisely V(k-1). Iteration 0 reads pre-loop memory, which the
+// preheader load captures — no peeling needed.
+//
+// v1 gates (didAny failure skips the loop):
+//   - natural loop with single latch + single-block preheader ending
+//     `br header`
+//   - a header phi iv stepping exactly +1 (latch incoming add(phi,1))
+//   - store/load geps with identical base value, 2-op form, indices
+//     affine in THE SAME iv phi: idx = A*iv + B (A,B const, A != 0)
+//   - Bs - Bl == A  (load index lags store index by one stride)
+//   - byte delta |A * indexUnit| >= access size (no partial overlap
+//     between consecutive store addresses and the load address)
+//   - store value type == load result type
+//   - store's block dominates the latch (value available on back-edge)
+//   - every other memory-writing inst in the loop is proven NoAlias
+//     against the load address (calls/fences/asm/atomics reject)
+//   - bases + iv-init dominate the preheader
+//
+// One transform per run(); the pipeline fixpoint re-detects.
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual, FunctionAnalysisCache };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeDominates, irDomtreeFree };
+import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
+import muvm::passes::alias_analysis { AliasAnalysis };
+import muvm::irMetadata { callMayWriteMemory };
+import std::mman { alloc, dealloc };
+import std::ios { eprintln };
+
+struct PredComPass
+{
+    IrContext* ctx;
+    IrFunc* func;
+    IrDomTree* dt;
+    AliasAnalysis* aa;
+    bool ownAA;
+    u64 transformed;
+
+    PredComPass new(IrContext* c, IrFunc* f)
+    {
+        return PredComPass {
+            .ctx = c, .func = f, .dt = null, .aa = null,
+            .ownAA = false, .transformed = 0
+        };
+    }
+
+    bool inLoop(IrLoop* lp, IrBlock* b)
+    {
+        for (u32 i = 0; i < lp->nblocks; i++)
+            if (lp->blocks[i] == b) return true;
+        return false;
+    }
+
+    IrBlock* findPreheader(IrLoop* lp)
+    {
+        IrBlock* pre = null;
+        for (u32 bi = 0; bi < self.func->nblocks; bi++)
+        {
+            IrBlock* b = self.func->blocks[bi];
+            if (b == null || self.inLoop(lp, b)) continue;
+            for (u32 si = 0; si < b->nsuccs; si++)
+            {
+                if (!self.inLoop(lp, b->succs[si])) continue;
+                if (b->succs[si] != lp->header) return null;
+                if (pre != null && pre != b) return null;
+                pre = b;
+            }
+        }
+        if (pre == null || pre->ninsts == 0) return null;
+        IrInst* tm = pre->insts[pre->ninsts - 1];
+        if (tm == null || tm->opcode != IrOpcode::Br || tm->nops < 1) return null;
+        if ((IrBlock*)tm->ops[0] != lp->header) return null;
+        return pre;
+    }
+
+    // bytes per index unit of a 2-op gep (same rule as loopver/memidiom)
+    i64 indexUnit(IrInst* gep)
+    {
+        IrType* bt = gep->ops[0] != null ? gep->ops[0]->type : null;
+        if (bt == null) return 1;
+        IrType* t = null;
+        if (bt->kind == IrTypeKind::Ptr) t = bt->elem;
+        else t = bt;
+        if (t == null) return 1;
+        if (t->kind == IrTypeKind::Array || t->kind == IrTypeKind::Vector ||
+            t->kind == IrTypeKind::Ptr)
+        {
+            if (t->elem == null) return 0;
+            return (i64)self.ctx->irTypeSizeOf(t->elem);
+        }
+        return 1;
+    }
+
+    // is `v` an affine expr A*iv + B in phi `iv`? Fills A,B (i64).
+    // Handles: iv itself, add/sub X,ConstInt, mul X,ConstInt (either
+    // operand order, one level of nesting through add/mul).
+    bool matchAffine(IrValue* v, IrValue* iv, i64* A, i64* B)
+    {
+        if (v == iv) { *A = 1; *B = 0; return true; }
+        if (v == null || v->kind != IrValueKind::Inst) return false;
+        IrInst* i = (IrInst*)v;
+        if (i->opcode == IrOpcode::Add || i->opcode == IrOpcode::Sub)
+        {
+            // find the const operand
+            IrValue* x = null;
+            i64 k = 0;
+            bool gotK = false;
+            for (u32 oi = 0; oi < i->nops; oi++)
+            {
+                IrValue* o = i->ops[oi];
+                if (o != null && o->kind == IrValueKind::ConstInt &&
+                    (i->opcode == IrOpcode::Add || oi == 1))
+                {
+                    k = (i64)o->valData;
+                    if (i->opcode == IrOpcode::Sub) k = -k;
+                    gotK = true;
+                }
+                else x = o;
+            }
+            if (!gotK || x == null) return false;
+            if (!self.matchAffine(x, iv, A, B)) return false;
+            *B += k;
+            return true;
+        }
+        if (i->opcode == IrOpcode::Shl)
+        {
+            // algebraic rewrites mul-by-pow2 to shl — same affine form
+            IrValue* x = null;
+            i64 c = 0;
+            bool gotC = false;
+            for (u32 oi = 0; oi < i->nops; oi++)
+            {
+                IrValue* o = i->ops[oi];
+                if (o != null && o->kind == IrValueKind::ConstInt)
+                {
+                    c = (i64)o->valData; gotC = true;
+                }
+                else x = o;
+            }
+            if (!gotC || x == null || c < 0 || c > 62) return false;
+            if (!self.matchAffine(x, iv, A, B)) return false;
+            i64 m = (i64)1 << c;
+            *A *= m;
+            *B *= m;
+            return true;
+        }
+        if (i->opcode == IrOpcode::Mul)
+        {
+            IrValue* x = null;
+            i64 c = 0;
+            bool gotC = false;
+            for (u32 oi = 0; oi < i->nops; oi++)
+            {
+                IrValue* o = i->ops[oi];
+                if (o != null && o->kind == IrValueKind::ConstInt)
+                {
+                    c = (i64)o->valData; gotC = true;
+                }
+                else x = o;
+            }
+            if (!gotC || x == null || c == 0) return false;
+            if (!self.matchAffine(x, iv, A, B)) return false;
+            *A *= c;
+            *B *= c;
+            return true;
+        }
+        return false;
+    }
+
+    // find the header phi stepping exactly +1; returns it or null
+    IrInst* findUnitIV(IrLoop* lp)
+    {
+        for (u32 ii = 0; ii < lp->header->ninsts; ii++)
+        {
+            IrInst* phi = lp->header->insts[ii];
+            if (phi->opcode != IrOpcode::Phi) break;
+            bool steps = false;
+            for (u32 pi = 0; pi + 1 < phi->nops; pi += 2)
+            {
+                IrBlock* pb = (IrBlock*)phi->ops[pi + 1];
+                if (pb != lp->latch) continue;
+                IrValue* v = phi->ops[pi];
+                if (v == null || v->kind != IrValueKind::Inst) continue;
+                IrInst* st = (IrInst*)v;
+                if (st->opcode == IrOpcode::Add && st->nops == 2)
+                {
+                    bool p0 = st->ops[0] == &phi->base;
+                    bool p1 = st->ops[1] == &phi->base;
+                    if (p0 || p1)
+                    {
+                        IrValue* k = p0 ? st->ops[1] : st->ops[0];
+                        if (k != null && k->kind == IrValueKind::ConstInt &&
+                            k->valData == 1)
+                            steps = true;
+                    }
+                }
+            }
+            if (steps) return phi;
+        }
+        return null;
+    }
+
+    // does inst write memory (conservatively)?
+    bool isWriter(IrInst* i)
+    {
+        return i->opcode == IrOpcode::Store ||
+               i->opcode == IrOpcode::AtomicStore ||
+               i->opcode == IrOpcode::AtomicRmw ||
+               i->opcode == IrOpcode::AtomicCmpXchg ||
+               i->opcode == IrOpcode::Fence ||
+               i->opcode == IrOpcode::InlineAsm ||
+               i->opcode == IrOpcode::Call;
+    }
+
+    // every memory writer in the loop other than `skip` must be
+    // proven unable to clobber `loadAddr`
+    bool noClobber(IrLoop* lp, IrInst* skip, IrValue* loadAddr)
+    {
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 ii = 0; ii < b->ninsts; ii++)
+            {
+                IrInst* w = b->insts[ii];
+                if (w == null || w == skip || !self.isWriter(w)) continue;
+                if (w->opcode == IrOpcode::Call)
+                {
+                    if (self.aa != null)
+                    {
+                        if (self.aa->mayCallClobber(w, loadAddr)) return false;
+                    }
+                    else if (callMayWriteMemory(w)) return false;
+                    continue;
+                }
+                if (w->opcode == IrOpcode::Fence ||
+                    w->opcode == IrOpcode::InlineAsm ||
+                    w->opcode == IrOpcode::AtomicRmw ||
+                    w->opcode == IrOpcode::AtomicCmpXchg)
+                    return false;
+                // Store / AtomicStore: addr is ops[1]
+                if (w->nops >= 2)
+                {
+                    if (!self.aa->isNoAlias(w->ops[1], loadAddr)) return false;
+                }
+                else return false;
+            }
+        }
+        return true;
+    }
+
+    // value dominates block (def block dominates, or same block and
+    // inst precedes — for preheader emission we only need block-level)
+    bool dominatesPre(IrValue* v, IrBlock* pre)
+    {
+        if (v == null) return false;
+        if (v->kind != IrValueKind::Inst) return true;  // const/arg/global
+        IrInst* d = (IrInst*)v;
+        if (d->parent == null) return false;
+        return irDomtreeDominates(self.dt, d->parent, pre);
+    }
+
+    // emit `idx = A*init + B` then `addr = gep base, idx` then
+    // `v = load ty addr` into preheader; returns the load inst
+    IrInst* emitFirstLoad(IrBlock* pre, IrValue* base, IrValue* init,
+                          i64 A, i64 B)
+    {
+        IrInst* term = pre->insts[pre->ninsts - 1];
+        IrValue* idx = init;
+        // idx = init * A  (skip when A == 1)
+        if (A != 1)
+        {
+            IrValue* ka = self.ctx->constInt(self.ctx->tyInt(64), (u64)A);
+            IrValue** mo = alloc<IrValue*>((usize)2);
+            mo[0] = init; mo[1] = ka;
+            IrInst* mi = self.ctx->createInst(IrOpcode::Mul, self.ctx->tyInt(64), mo, 2, 0, 0);
+            dealloc<IrValue*>(mo);
+            init->addUser(mi); ka->addUser(mi);
+            pre->insertBefore(mi, term);
+            idx = &mi->base;
+        }
+        // idx += B  (skip when B == 0)
+        if (B != 0)
+        {
+            IrValue* kb = self.ctx->constInt(self.ctx->tyInt(64), (u64)B);
+            IrValue** ao = alloc<IrValue*>((usize)2);
+            ao[0] = idx; ao[1] = kb;
+            IrInst* ai = self.ctx->createInst(IrOpcode::Add, self.ctx->tyInt(64), ao, 2, 0, 0);
+            dealloc<IrValue*>(ao);
+            idx->addUser(ai); kb->addUser(ai);
+            pre->insertBefore(ai, term);
+            idx = &ai->base;
+        }
+        // addr = gep base, idx  (result type = base ptr type)
+        IrValue** go = alloc<IrValue*>((usize)2);
+        go[0] = base; go[1] = idx;
+        IrInst* gi = self.ctx->createInst(IrOpcode::Gep, base->type, go, 2, 0, 0);
+        dealloc<IrValue*>(go);
+        base->addUser(gi); idx->addUser(gi);
+        pre->insertBefore(gi, term);
+        return gi;
+    }
+
+    bool tryLoop(IrLoop* lp)
+    {
+        if (lp == null || lp->header == null || lp->latch == null) return false;
+        IrBlock* pre = self.findPreheader(lp);
+        if (pre == null) return false;
+        IrInst* iv = self.findUnitIV(lp);
+        if (iv == null) return false;
+        // index arithmetic is emitted as i64 — require an i64 iv
+        if (iv->base.type == null || self.ctx->irTypeSizeOf(iv->base.type) != 8)
+            return false;
+        IrValue* ivv = &iv->base;
+
+        // iv init = the non-latch incoming value
+        IrValue* ivInit = null;
+        for (u32 pi = 0; pi + 1 < iv->nops; pi += 2)
+        {
+            IrBlock* pb = (IrBlock*)iv->ops[pi + 1];
+            if (pb != lp->latch)
+            {
+                ivInit = iv->ops[pi];
+                break;
+            }
+        }
+        if (ivInit == null) return false;
+
+        // scan for (store, load) candidate pairs
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* bb = lp->blocks[bi];
+            for (u32 si = 0; si < bb->ninsts; si++)
+            {
+                IrInst* st = bb->insts[si];
+                if (st == null || st->opcode != IrOpcode::Store || st->nops < 2)
+                    continue;
+                IrValue* sAddr = st->ops[1];
+                if (sAddr == null || sAddr->kind != IrValueKind::Inst) continue;
+                IrInst* sg = (IrInst*)sAddr;
+                if (sg->opcode != IrOpcode::Gep || sg->nops != 2) continue;
+                IrValue* sBase = sg->ops[0];
+                IrValue* sIdx = sg->ops[1];
+                if (sBase == null || sIdx == null) continue;
+                i64 As = 0;
+                i64 Bs = 0;
+                if (!self.matchAffine(sIdx, ivv, &As, &Bs)) continue;
+                if (As == 0) continue;
+
+                for (u32 bj = 0; bj < lp->nblocks; bj++)
+                {
+                    IrBlock* lb = lp->blocks[bj];
+                    for (u32 li = 0; li < lb->ninsts; li++)
+                    {
+                        IrInst* ld = lb->insts[li];
+                        if (ld == null || ld->opcode != IrOpcode::Load || ld->nops < 1)
+                            continue;
+                        IrValue* lAddr = ld->ops[0];
+                        if (lAddr == null || lAddr->kind != IrValueKind::Inst) continue;
+                        IrInst* lg = (IrInst*)lAddr;
+                        if (lg->opcode != IrOpcode::Gep || lg->nops != 2) continue;
+                        if (lg->ops[0] != sBase) continue;      // same base value
+                        i64 Al = 0;
+                        i64 Bl = 0;
+                        if (!self.matchAffine(lg->ops[1], ivv, &Al, &Bl)) continue;
+                        if (Al != As) continue;
+                        if (Bs - Bl != As) continue;            // lag by one stride
+
+                        // types: stored value == loaded result
+                        if (st->ops[0] == null) continue;
+                        if (!irTypeEqual(st->ops[0]->type, ld->base.type)) continue;
+
+                        // overlap guard: byte delta between consecutive
+                        // store addrs must fully clear the load access
+                        i64 unit = self.indexUnit(lg);
+                        i64 delta = As * unit;
+                        u32 sz = self.ctx->irTypeSizeOf(ld->base.type);
+                        if (sz == 0) sz = 1;
+                        if (!(delta >= (i64)sz || delta <= -(i64)sz)) continue;
+
+                        // store must reach the latch (value on back-edge)
+                        if (!irDomtreeDominates(self.dt, st->parent, lp->latch))
+                            continue;
+
+                        // no clobber between store(k-1) and load(k)
+                        if (!self.noClobber(lp, st, lAddr)) continue;
+
+                        // bases + iv-init usable in preheader
+                        if (!self.dominatesPre(sBase, pre)) continue;
+                        if (!self.dominatesPre(ivInit, pre)) continue;
+                        if (!self.dominatesPre(lg->ops[0], pre)) continue;
+
+                        return self.apply(lp, pre, st, ld, lg, sBase, ivInit, As, Bl);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool apply(IrLoop* lp, IrBlock* pre, IrInst* st, IrInst* ld,
+               IrInst* lg, IrValue* base, IrValue* ivInit,
+               i64 As, i64 Bl)
+    {
+        // header must have exactly the two expected preds before we
+        // mutate anything (an unexpected third pred would strand the
+        // emitted preheader load)
+        IrBlock* hdr0 = lp->header;
+        if (hdr0->npreds != 2) return false;
+        bool hasPre = false;
+        bool hasLatch = false;
+        for (u32 pi = 0; pi < hdr0->npreds; pi++)
+        {
+            if (hdr0->preds[pi] == pre) hasPre = true;
+            if (hdr0->preds[pi] == lp->latch) hasLatch = true;
+        }
+        if (!hasPre || !hasLatch) return false;
+
+        // first-iteration value: load at idx = A*init + Bl in preheader
+        IrInst* g0 = self.emitFirstLoad(pre, base, ivInit, As, Bl);
+        if (g0 == null) return false;
+        IrValue** lo = alloc<IrValue*>((usize)1);
+        lo[0] = &g0->base;
+        IrInst* firstLd = self.ctx->createInst(IrOpcode::Load, ld->base.type, lo, 1, 0, 0);
+        dealloc<IrValue*>(lo);
+        (&g0->base)->addUser(firstLd);
+        IrInst* term = pre->insts[pre->ninsts - 1];
+        pre->insertBefore(firstLd, term);
+
+        // header phi: [first, pre] + [storeVal, latch] — build pairs in
+        // header->preds order for verifier friendliness
+        IrBlock* hdr = lp->header;
+        u32 np = hdr->npreds;
+        IrValue** pops = alloc<IrValue*>((usize)(np * 2));
+        u32 filled = 0;
+        for (u32 pi = 0; pi < np; pi++)
+        {
+            IrBlock* pb = hdr->preds[pi];
+            IrValue* vv = null;
+            if (pb == pre) vv = &firstLd->base;
+            else if (pb == lp->latch) vv = st->ops[0];
+            else { dealloc<IrValue*>(pops); return false; }
+            pops[filled * 2] = vv;
+            pops[filled * 2 + 1] = &pb->base;
+            filled++;
+        }
+        IrInst* ph = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
+                                          pops, filled * 2, 0, 0);
+        dealloc<IrValue*>(pops);
+        for (u32 oi = 0; oi < filled * 2; oi++)
+            if (ph->ops[oi] != null) ph->ops[oi]->addUser(ph);
+        // insert after existing phis (before first non-phi inst)
+        IrInst* anchor = null;
+        for (u32 ii = 0; ii < hdr->ninsts; ii++)
+        {
+            IrInst* x = hdr->insts[ii];
+            if (x->opcode != IrOpcode::Phi) { anchor = x; break; }
+        }
+        if (anchor != null) hdr->insertBefore(ph, anchor);
+        else hdr->addInst(ph);
+
+        // replace all uses of the load with the phi, then delete it
+        ld->base.replaceAllUses(&ph->base);
+        ld->erase();
+
+        self.transformed++;
+        if (gVerbose)
+            eprintln("predcom: forwarded store->load across backedge @{}",
+                hdr->base.name);
+        return true;
+    }
+
+    bool run()
+    {
+        if (self.func == null || self.func->nblocks == 0) return false;
+        self.dt = irDomtreeNew(self.func);
+        if (self.dt == null) return false;
+        FunctionAnalysisCache* cache = self.ctx->getOrCreateAnalysisCache(self.func);
+        AliasAnalysis* aaPtr = (AliasAnalysis*)cache->aliasAnalysis;
+        AliasAnalysis aaOwned = AliasAnalysis::new(self.ctx);
+        if (aaPtr != null && cache->generation == self.ctx->analysisGeneration)
+        {
+            self.aa = aaPtr;
+            self.ownAA = false;
+        }
+        else
+        {
+            aaOwned.analyze(self.func);
+            self.aa = &aaOwned;
+            self.ownAA = true;
+        }
+
+        bool didAny = false;
+        loop {
+            IrLoop** loops = irLoopDetectNatural(self.func);
+            bool did = false;
+            if (loops != null)
+            {
+                for (u32 i = 0; loops[i] != null; i++)
+                {
+                    if (self.tryLoop(loops[i]))
+                    {
+                        irDomtreeFree(self.dt);
+                        self.dt = irDomtreeNew(self.func);
+                        did = true; didAny = true;
+                        break;
+                    }
+                }
+                irLoopDestroy(loops);
+            }
+            if (!did) break;
+        }
+        if (self.dt != null) { irDomtreeFree(self.dt); self.dt = null; }
+        if (self.ownAA && self.aa != null) self.aa->deinit();
+        if (gVerbose && self.transformed > 0)
+            eprintln("predcom: {} forward(s)", self.transformed);
+        return didAny;
+    }
+}
+
+pub bool muvmPassPredCom(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    PredComPass pass = PredComPass::new(ctx, func);
+    return pass.run();
+}
