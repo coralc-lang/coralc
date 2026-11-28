@@ -40,7 +40,7 @@
 // One transform per run(); the pipeline fixpoint re-detects.
 
 import muvm::passes::common { gVerbose };
-import muvm::irOps { IrOpcode };
+import muvm::irOps { IrOpcode, IrICmpPred, irOpcodeIsTerminator };
 import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual, FunctionAnalysisCache };
 import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeDominates, irDomtreeFree };
 import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy };
@@ -48,6 +48,54 @@ import muvm::passes::alias_analysis { AliasAnalysis };
 import muvm::irMetadata { callMayWriteMemory };
 import std::mman { alloc, dealloc };
 import std::ios { eprintln };
+
+// operand-order swap / logical invert on icmp predicates (no helpers
+// exist in irOps — the enum is a plain ordered list)
+IrICmpPred icmpSwapPred(IrICmpPred p)
+{
+    switch (p)
+    {
+        IrICmpPred::Slt => { return IrICmpPred::Sgt; },
+        IrICmpPred::Sle => { return IrICmpPred::Sge; },
+        IrICmpPred::Sgt => { return IrICmpPred::Slt; },
+        IrICmpPred::Sge => { return IrICmpPred::Sle; },
+        IrICmpPred::Ult => { return IrICmpPred::Ugt; },
+        IrICmpPred::Ule => { return IrICmpPred::Uge; },
+        IrICmpPred::Ugt => { return IrICmpPred::Ult; },
+        IrICmpPred::Uge => { return IrICmpPred::Ule; },
+        else => { return p; }   // eq/ne symmetric
+    }
+}
+
+IrICmpPred icmpInvertPred(IrICmpPred p)
+{
+    switch (p)
+    {
+        IrICmpPred::Eq => { return IrICmpPred::Ne; },
+        IrICmpPred::Ne => { return IrICmpPred::Eq; },
+        IrICmpPred::Slt => { return IrICmpPred::Sge; },
+        IrICmpPred::Sle => { return IrICmpPred::Sgt; },
+        IrICmpPred::Sgt => { return IrICmpPred::Sle; },
+        IrICmpPred::Sge => { return IrICmpPred::Slt; },
+        IrICmpPred::Ult => { return IrICmpPred::Uge; },
+        IrICmpPred::Ule => { return IrICmpPred::Ugt; },
+        IrICmpPred::Ugt => { return IrICmpPred::Ule; },
+        IrICmpPred::Uge => { return IrICmpPred::Ult; },
+        else => { return p; }
+    }
+}
+
+// u64 -> decimal into buf (>=20 bytes); returns length
+u32 u64decSmall(u64 v, u8* buf)
+{
+    u8[20] tmp;
+    u32 tn = 0;
+    if (v == 0) { buf[0] = '0'; return 1; }
+    while (v > 0) { tmp[tn++] = (u8)('0' + (v % 10)); v = v / 10; }
+    u32 n = 0;
+    while (tn > 0) { tn--; buf[n++] = tmp[tn]; }
+    return n;
+}
 
 struct PredComPass
 {
@@ -222,6 +270,48 @@ struct PredComPass
         return null;
     }
 
+    // speculation guard for the preheader first-load: the original
+    // load must execute on iteration 0 of every entry, otherwise the
+    // emitted load reads memory the scalar program never touches
+    // (e.g. n=0 loops — potential fault). Sufficient condition:
+    //   - ldb dominates the latch: every completed iteration loads
+    //   - ldb dominates every in-loop exit-source block: no exit path
+    //     can leave the loop without passing the load
+    //   - ldb dominates every nested natural-loop header inside lp:
+    //     a diverging inner loop cannot spin before the first load
+    // Dominance is global, but loop blocks are unreachable until the
+    // header is entered (findPreheader rejects outside edges to
+    // non-header blocks), so each header->latch/exit segment of a
+    // path must itself pass ldb — the guarantee holds per-iteration.
+    bool loadRunsIter0(IrLoop* lp, IrLoop** loops, IrBlock* ldb)
+    {
+        if (ldb == null || lp->latch == null) return false;
+        if (!irDomtreeDominates(self.dt, ldb, lp->latch)) return false;
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            for (u32 si = 0; si < b->nsuccs; si++)
+            {
+                if (!self.inLoop(lp, b->succs[si]) &&
+                    !irDomtreeDominates(self.dt, ldb, b))
+                    return false;
+            }
+        }
+        if (loops != null)
+        {
+            for (u32 i = 0; loops[i] != null; i++)
+            {
+                IrLoop* o = loops[i];
+                if (o == lp || o->header == null || o->header == lp->header)
+                    continue;
+                if (self.inLoop(lp, o->header) &&
+                    !irDomtreeDominates(self.dt, ldb, o->header))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     // does inst write memory (conservatively)?
     bool isWriter(IrInst* i)
     {
@@ -281,12 +371,21 @@ struct PredComPass
         return irDomtreeDominates(self.dt, d->parent, pre);
     }
 
-    // emit `idx = A*init + B` then `addr = gep base, idx` then
-    // `v = load ty addr` into preheader; returns the load inst
-    IrInst* emitFirstLoad(IrBlock* pre, IrValue* base, IrValue* init,
+    // insert before the block's terminator, or append when the block
+    // has no terminator yet (freshly created load block)
+    void emitIns(IrBlock* b, IrInst* i)
+    {
+        if (b->ninsts > 0 &&
+            irOpcodeIsTerminator(b->insts[b->ninsts - 1]->opcode))
+            b->insertBefore(i, b->insts[b->ninsts - 1]);
+        else b->addInst(i);
+    }
+
+    // emit `idx = A*init + B` then `addr = gep base, idx` into dst;
+    // returns the gep inst
+    IrInst* emitFirstLoad(IrBlock* dst, IrValue* base, IrValue* init,
                           i64 A, i64 B)
     {
-        IrInst* term = pre->insts[pre->ninsts - 1];
         IrValue* idx = init;
         // idx = init * A  (skip when A == 1)
         if (A != 1)
@@ -297,7 +396,7 @@ struct PredComPass
             IrInst* mi = self.ctx->createInst(IrOpcode::Mul, self.ctx->tyInt(64), mo, 2, 0, 0);
             dealloc<IrValue*>(mo);
             init->addUser(mi); ka->addUser(mi);
-            pre->insertBefore(mi, term);
+            self.emitIns(dst, mi);
             idx = &mi->base;
         }
         // idx += B  (skip when B == 0)
@@ -309,7 +408,7 @@ struct PredComPass
             IrInst* ai = self.ctx->createInst(IrOpcode::Add, self.ctx->tyInt(64), ao, 2, 0, 0);
             dealloc<IrValue*>(ao);
             idx->addUser(ai); kb->addUser(ai);
-            pre->insertBefore(ai, term);
+            self.emitIns(dst, ai);
             idx = &ai->base;
         }
         // addr = gep base, idx  (result type = base ptr type)
@@ -318,11 +417,99 @@ struct PredComPass
         IrInst* gi = self.ctx->createInst(IrOpcode::Gep, base->type, go, 2, 0, 0);
         dealloc<IrValue*>(go);
         base->addUser(gi); idx->addUser(gi);
-        pre->insertBefore(gi, term);
+        self.emitIns(dst, gi);
         return gi;
     }
 
-    bool tryLoop(IrLoop* lp)
+    // guarded-variant preconditions (no mutation). While-shape loops
+    // put the exit test in the header: iteration 0 runs iff the guard
+    // icmp selects the in-loop successor. We can then emit the
+    // first-iteration load on a side path taken only when the guard
+    // says the loop will iterate — recovering the canonical
+    // `for(i=0;i<n;i++)` shape that loadRunsIter0 must reject.
+    //
+    // Fills guard info via out-params; returns true when applicable.
+    bool guardShape(IrLoop* lp, IrBlock* pre, IrValue* ivv,
+                    IrValue* ivInit, IrValue** invOut,
+                    IrICmpPred* predOut, bool* ivIsLhsOut,
+                    bool* iterOnTrueOut)
+    {
+        *invOut = null;
+        IrBlock* hdr = lp->header;
+        if (hdr == null || hdr->ninsts == 0) return false;
+        IrInst* tm = hdr->insts[hdr->ninsts - 1];
+        if (tm == null || tm->opcode != IrOpcode::CondBr || tm->nops < 3)
+            return false;
+        IrBlock* tt = (IrBlock*)tm->ops[1];
+        IrBlock* ft = (IrBlock*)tm->ops[2];
+        if (tt == null || ft == null) return false;
+        bool tIn = self.inLoop(lp, tt);
+        bool fIn = self.inLoop(lp, ft);
+        if (tIn == fIn) return false;    // need exactly one in-loop edge
+        IrBlock* bodyT = tIn ? tt : ft;
+        *iterOnTrueOut = tIn;
+        (void)bodyT;
+        // cond value must be an icmp using the iv phi on one side and
+        // a preheader-usable invariant on the other
+        IrValue* cv = tm->ops[0];
+        if (cv == null || cv->kind != IrValueKind::Inst) return false;
+        IrInst* cmp = (IrInst*)cv;
+        if (cmp->opcode != IrOpcode::ICmp || cmp->nops != 2) return false;
+        IrValue* a = cmp->ops[0];
+        IrValue* b = cmp->ops[1];
+        IrValue* inv = null;
+        bool ivLhs = false;
+        if (a == ivv && b != ivv) { inv = b; ivLhs = true; }
+        else if (b == ivv && a != ivv) { inv = a; ivLhs = false; }
+        else return false;
+        if (inv == null) return false;
+        // invariant must be usable in the preheader: defined outside
+        // the loop and dominating it (dominatesPre rejects in-loop
+        // defs automatically — they cannot dominate an outside block)
+        if (!self.dominatesPre(inv, pre)) return false;
+        if (!self.dominatesPre(ivInit, pre)) return false;
+        *invOut = inv;
+        *predOut = cmp->icmpPred;
+        *ivIsLhsOut = ivLhs;
+        return true;
+    }
+
+    // guarded variant of loadRunsIter0: the first-load block only runs
+    // when the guard selects the in-loop edge, so exits through the
+    // header itself need no domination — every OTHER way iter-0 can
+    // leave or diverge must still pass through ldb.
+    bool guardedIter0Ok(IrLoop* lp, IrLoop** loops, IrBlock* ldb)
+    {
+        IrBlock* hdr = lp->header;
+        if (ldb == null || lp->latch == null || hdr == null) return false;
+        if (!irDomtreeDominates(self.dt, ldb, lp->latch)) return false;
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* b = lp->blocks[bi];
+            if (b == hdr) continue;    // header exit = the guard edge
+            for (u32 si = 0; si < b->nsuccs; si++)
+            {
+                if (!self.inLoop(lp, b->succs[si]) &&
+                    !irDomtreeDominates(self.dt, ldb, b))
+                    return false;
+            }
+        }
+        if (loops != null)
+        {
+            for (u32 i = 0; loops[i] != null; i++)
+            {
+                IrLoop* o = loops[i];
+                if (o == lp || o->header == null || o->header == hdr)
+                    continue;
+                if (self.inLoop(lp, o->header) &&
+                    !irDomtreeDominates(self.dt, ldb, o->header))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    bool tryLoop(IrLoop* lp, IrLoop** loops)
     {
         if (lp == null || lp->header == null || lp->latch == null) return false;
         IrBlock* pre = self.findPreheader(lp);
@@ -406,17 +593,242 @@ struct PredComPass
                         // no clobber between store(k-1) and load(k)
                         if (!self.noClobber(lp, st, lAddr)) continue;
 
+                        // the preheader first-load must not speculate:
+                        // either the original load provably runs on
+                        // iteration 0, or the header guard lets us put
+                        // the load on an iterate-only side path
+                        bool iter0 = self.loadRunsIter0(lp, loops, lb);
+                        IrValue* gInv = null;
+                        IrICmpPred gPred = IrICmpPred::Eq;
+                        bool gIvLhs = false;
+                        bool gIterTrue = false;
+                        bool guarded = false;
+                        if (!iter0)
+                        {
+                            IrTypeKind lk = ld->base.type != null ?
+                                ld->base.type->kind : IrTypeKind::Int;
+                            if (lk == IrTypeKind::Int || lk == IrTypeKind::Ptr)
+                            {
+                                guarded = self.guardShape(lp, pre, ivv,
+                                    ivInit, &gInv, &gPred, &gIvLhs,
+                                    &gIterTrue);
+                                if (guarded &&
+                                    !self.guardedIter0Ok(lp, loops, lb))
+                                    guarded = false;
+                            }
+                        }
+                        if (!iter0 && !guarded) continue;
+
                         // bases + iv-init usable in preheader
                         if (!self.dominatesPre(sBase, pre)) continue;
                         if (!self.dominatesPre(ivInit, pre)) continue;
                         if (!self.dominatesPre(lg->ops[0], pre)) continue;
 
+                        if (guarded)
+                            return self.applyGuarded(lp, pre, st, ld, lg,
+                                sBase, ivInit, As, Bl, gInv, gPred,
+                                gIvLhs, gIterTrue);
                         return self.apply(lp, pre, st, ld, lg, sBase, ivInit, As, Bl);
                     }
                 }
             }
         }
         return false;
+    }
+
+    // guarded variant: header guard icmp decides iteration 0. Emit a
+    // preheader copy of the guard (iv -> init); on the iterate edge a
+    // new preLoad block performs the first-iteration load, on the
+    // not-taken edge control falls through to the header directly.
+    // The forwarded phi gets a dummy 0 incoming on the skip edge —
+    // unreachable whenever the phi value is actually used.
+    bool applyGuarded(IrLoop* lp, IrBlock* pre, IrInst* st, IrInst* ld,
+                      IrInst* lg, IrValue* base, IrValue* ivInit,
+                      i64 As, i64 Bl, IrValue* inv, IrICmpPred pred,
+                      bool ivLhs, bool iterOnTrue)
+    {
+        IrBlock* hdr = lp->header;
+        if (hdr->npreds != 2) return false;
+        bool hasPre = false;
+        bool hasLatch = false;
+        for (u32 pi = 0; pi < hdr->npreds; pi++)
+        {
+            if (hdr->preds[pi] == pre) hasPre = true;
+            if (hdr->preds[pi] == lp->latch) hasLatch = true;
+        }
+        if (!hasPre || !hasLatch) return false;
+        // every existing header phi must have a (v, pre) pair we can
+        // duplicate for the new preLoad edge
+        for (u32 ii = 0; ii < hdr->ninsts; ii++)
+        {
+            IrInst* x = hdr->insts[ii];
+            if (x->opcode != IrOpcode::Phi) break;
+            bool sawPre = false;
+            for (u32 pi = 0; pi + 1 < x->nops; pi += 2)
+                if ((IrBlock*)x->ops[pi + 1] == pre) sawPre = true;
+            if (!sawPre) return false;
+        }
+
+        // 1. guard icmp in preheader: icmp P' ivInit, inv
+        IrICmpPred p = pred;
+        if (!ivLhs) p = icmpSwapPred(p);
+        if (!iterOnTrue) p = icmpInvertPred(p);
+        IrValue* g;
+        {
+            IrValue** io = alloc<IrValue*>((usize)2);
+            io[0] = ivInit; io[1] = inv;
+            IrInst* gi = self.ctx->createInst(IrOpcode::ICmp,
+                self.ctx->tyInt(1), io, 2, (u64)p, 0);
+            dealloc<IrValue*>(io);
+            ivInit->addUser(gi); inv->addUser(gi);
+            self.emitIns(pre, gi);
+            g = &gi->base;
+        }
+
+        // 2. preLoad block: first-iteration gep+load, then br merge
+        u8[32] nb;
+        u32 nn = 0;
+        nb[nn++] = 'p'; nb[nn++] = 'c'; nb[nn++] = 'l';
+        nn += u64decSmall(self.transformed, nb + nn);
+        IrBlock* pl = self.ctx->createBlock(str::fromParts((u8*)nb, (usize)nn));
+        self.func->addBlock(pl);
+        IrInst* g0 = self.emitFirstLoad(pl, base, ivInit, As, Bl);
+        if (g0 == null) return false;
+        IrInst* firstLd;
+        {
+            IrValue** lo = alloc<IrValue*>((usize)1);
+            lo[0] = &g0->base;
+            firstLd = self.ctx->createInst(IrOpcode::Load, ld->base.type,
+                                           lo, 1, 0, 0);
+            dealloc<IrValue*>(lo);
+            (&g0->base)->addUser(firstLd);
+            pl->addInst(firstLd);
+        }
+
+        // 3. merge block: phi [firstLd, pl] / [dummy, pre], br header.
+        // Keeping the header at two preds ({merge, latch}) preserves
+        // the single-preheader invariant every other loop pass relies
+        // on — loop_canon would otherwise try to merge two outside
+        // entries carrying different phi values.
+        u8[32] mb;
+        u32 mn = 0;
+        mb[mn++] = 'p'; mb[mn++] = 'c'; mb[mn++] = 'm';
+        mn += u64decSmall(self.transformed, mb + mn);
+        IrBlock* mg = self.ctx->createBlock(str::fromParts((u8*)mb, (usize)mn));
+        self.func->addBlock(mg);
+        IrValue* dummy = self.ctx->constInt(ld->base.type, (u64)0);
+        IrInst* phim;
+        {
+            IrValue** po = alloc<IrValue*>((usize)4);
+            po[0] = &firstLd->base; po[1] = &pl->base;
+            po[2] = dummy;          po[3] = &pre->base;
+            phim = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
+                                        po, 4, 0, 0);
+            dealloc<IrValue*>(po);
+            (&firstLd->base)->addUser(phim);
+            (&pl->base)->addUser(phim);
+            if (dummy != null) dummy->addUser(phim);
+            (&pre->base)->addUser(phim);
+            mg->addInst(phim);
+        }
+        {
+            IrValue** bo = alloc<IrValue*>((usize)1);
+            bo[0] = &hdr->base;
+            IrInst* br = self.ctx->createInst(IrOpcode::Br,
+                self.ctx->tyVoid(), bo, 1, 0, 0);
+            dealloc<IrValue*>(bo);
+            (&hdr->base)->addUser(br);
+            mg->addInst(br);
+        }
+        {
+            IrValue** bo = alloc<IrValue*>((usize)1);
+            bo[0] = &mg->base;
+            IrInst* br = self.ctx->createInst(IrOpcode::Br,
+                self.ctx->tyVoid(), bo, 1, 0, 0);
+            dealloc<IrValue*>(bo);
+            (&mg->base)->addUser(br);
+            pl->addInst(br);
+        }
+        // wire succ/pred edges
+        pl->addSucc(mg);
+        mg->addSucc(hdr);       // hdr.preds gains mg
+
+        // 4. rewire pre terminator: br hdr -> cond_br g, pl, mg
+        IrInst* pt = pre->insts[pre->ninsts - 1];
+        {
+            IrValue** co = alloc<IrValue*>((usize)3);
+            co[0] = g; co[1] = &pl->base; co[2] = &mg->base;
+            IrInst* cb = self.ctx->createInst(IrOpcode::CondBr,
+                self.ctx->tyVoid(), co, 3, 0, 0);
+            dealloc<IrValue*>(co);
+            g->addUser(cb);
+            (&pl->base)->addUser(cb);
+            (&mg->base)->addUser(cb);
+            pt->erase();
+            pre->addInst(cb);
+        }
+        // pre.succs was [hdr]; want [pl, mg]. hdr loses the pre edge;
+        // mg preds = {pl, pre} (added via the addSucc calls above and
+        // the cond_br operands' block refs are bookkeeping-free).
+        pre->removeSucc(hdr);
+        hdr->removePred(pre);
+        pre->addSucc(pl);
+        pre->addSucc(mg);       // mg.preds gains pre -> {pl, pre}
+
+        // 5. header phis: rename the (v, pre) pair's pred to mg — v
+        // dominates mg because it dominated pre's terminator and mg is
+        // only reachable through pre/pl (both dominated by pre)
+        for (u32 ii = 0; ii < hdr->ninsts; ii++)
+        {
+            IrInst* x = hdr->insts[ii];
+            if (x->opcode != IrOpcode::Phi) break;
+            for (u32 pi = 1; pi < x->nops; pi += 2)
+            {
+                if (x->ops[pi] == &pre->base)
+                {
+                    x->ops[pi]->removeUser(x);
+                    x->ops[pi] = &mg->base;
+                    (&mg->base)->addUser(x);
+                }
+            }
+        }
+
+        // 6. forwarded phi over preds {mg, latch}
+        u32 np = hdr->npreds;
+        IrValue** pops = alloc<IrValue*>((usize)(np * 2));
+        u32 filled = 0;
+        for (u32 pi = 0; pi < np; pi++)
+        {
+            IrBlock* pb = hdr->preds[pi];
+            IrValue* vv = null;
+            if (pb == mg) vv = &phim->base;
+            else if (pb == lp->latch) vv = st->ops[0];
+            else { dealloc<IrValue*>(pops); return false; }
+            pops[filled * 2] = vv;
+            pops[filled * 2 + 1] = &pb->base;
+            filled++;
+        }
+        IrInst* ph = self.ctx->createInst(IrOpcode::Phi, ld->base.type,
+                                          pops, filled * 2, 0, 0);
+        dealloc<IrValue*>(pops);
+        for (u32 oi = 0; oi < filled * 2; oi++)
+            if (ph->ops[oi] != null) ph->ops[oi]->addUser(ph);
+        IrInst* anchor = null;
+        for (u32 ii = 0; ii < hdr->ninsts; ii++)
+        {
+            IrInst* x = hdr->insts[ii];
+            if (x->opcode != IrOpcode::Phi) { anchor = x; break; }
+        }
+        if (anchor != null) hdr->insertBefore(ph, anchor);
+        else hdr->addInst(ph);
+
+        ld->base.replaceAllUses(&ph->base);
+        ld->erase();
+
+        self.transformed++;
+        if (gVerbose)
+            eprintln("predcom: guarded forward @{}", hdr->base.name);
+        return true;
     }
 
     bool apply(IrLoop* lp, IrBlock* pre, IrInst* st, IrInst* ld,
@@ -519,7 +931,7 @@ struct PredComPass
             {
                 for (u32 i = 0; loops[i] != null; i++)
                 {
-                    if (self.tryLoop(loops[i]))
+                    if (self.tryLoop(loops[i], loops))
                     {
                         irDomtreeFree(self.dt);
                         self.dt = irDomtreeNew(self.func);
