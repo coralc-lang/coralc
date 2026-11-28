@@ -29,6 +29,7 @@ pub struct VReg
     u64 constVal;
     u32 nuses;
     u8 noEmit;
+    u8 zx8;       /* value known zero-extended to 32+ bits (setcc/movzbl producers) */
     IrType* type;
 }
 
@@ -139,6 +140,12 @@ pub struct EmitCtx
     usize[32] memVal;
     u32[32] memW;
     u32 nmem;
+    /* store->load forwarding: addr -> stored IrValue (vreg alias,
+     * zero instructions — tighter than a mov) */
+    usize[16] stAddr;
+    usize[16] stVal;
+    u32[16] stW;
+    u32 nst;
     str labelPrefix;
     /* div pairing: rax/rdx still hold quot/rem for (divA,divB,divSigned)
      * from the immediately preceding div-family inst — a following
@@ -176,6 +183,7 @@ pub struct EmitCtx
             .ncse = 0,
             .capCse = 0,
             .nmem = 0,
+            .nst = 0,
             .labelPrefix = str::empty(),
             .divA = null,
             .divB = null,
@@ -228,7 +236,8 @@ pub struct EmitCtx
             }
             /* aggregate load: the "value" is the pointer itself —
              * alias directly to the address operand */
-            if (!ident && ii->opcode == IrOpcode::Load &&
+            if (!ident && (ii->opcode == IrOpcode::Load ||
+                 ii->opcode == IrOpcode::InsertValue) &&
                 ii->base.type != null &&
                 (ii->base.type->kind == IrTypeKind::Struct ||
                  ii->base.type->kind == IrTypeKind::Array ||
@@ -277,6 +286,7 @@ pub struct EmitCtx
         r->constVal = 0;
         r->nuses = 0;
         r->noEmit = 0;
+        r->zx8 = 0;
         r->type = v->type;
         vmapPut(&self.vmap, v, id);
         return id;
@@ -313,7 +323,30 @@ pub struct EmitCtx
         return null;
     }
 
-    pub void memClear() { self.nmem = 0; }
+    pub void memClear() { self.nmem = 0; self.nst = 0; }
+
+    /* record a scalar store for load forwarding; same-addr entries are
+     * replaced (latest store wins) */
+    pub void stRecord(IrValue* addr, IrValue* val, u32 w)
+    {
+        if (addr == null || val == null) return;
+        for (u32 i = 0; i < self.nst; i++)
+            if (self.stAddr[i] == (usize)addr) { self.nst = i; break; }
+        if (self.nst >= 16) self.nst = 0;
+        self.stAddr[self.nst] = (usize)addr;
+        self.stVal[self.nst] = (usize)val;
+        self.stW[self.nst] = w;
+        self.nst++;
+    }
+
+    pub IrValue* stLookup(IrValue* addr, u32 w)
+    {
+        if (addr == null) return null;
+        for (u32 i = 0; i < self.nst; i++)
+            if (self.stAddr[i] == (usize)addr && self.stW[i] == w)
+                return (IrValue*)(usize)self.stVal[i];
+        return null;
+    }
 
     pub void memRecord(IrValue* addr, IrValue* val, u32 w)
     {
@@ -802,18 +835,50 @@ pub void loadToReg(EmitCtx* c, IrValue* src, u8 dphys, u32 w)
         c->emit("\t# isel: unmapped operand\n");
         return;
     }
-    /* noEmit-folded allocas have no register home: rematerialize the
-     * address as leaq -off(%rbp). Normal allocas use their vreg. */
+    /* noEmit-folded allocas/geps have no register home:
+     * rematerialize the address. Allocas are rbp-off; geps fold to
+     * root+offset (root may itself be a noEmit alloca). */
     if (src->kind == IrValueKind::Inst &&
-        ((IrInst*)src)->opcode == IrOpcode::Alloca &&
         c->vregs[(usize)vid].noEmit != 0)
     {
-        i32 ao = allocaOffOf(c, src);
-        if (ao >= 0)
+        /* the operand may be a bitcast/gep alias of the folded value —
+         * resolve to the canonical inst before matching opcode */
+        IrValue* csv = canonAddr(c, src);
+        if (csv != null && csv->kind == IrValueKind::Inst)
+            src = csv;
+        IrInst* si = (IrInst*)src;
+        if (si->opcode == IrOpcode::Alloca)
         {
-            c->emit("\tleaq -"); c->emitI64((i64)ao); c->emit("(%rbp), ");
-            c->emit(dreg); c->emitLine("");
-            return;
+            i32 ao = allocaOffOf(c, src);
+            if (ao >= 0)
+            {
+                c->emit("\tleaq -"); c->emitI64((i64)ao); c->emit("(%rbp), ");
+                c->emit(dreg); c->emitLine("");
+                return;
+            }
+        }
+        else if (si->opcode == IrOpcode::Gep)
+        {
+            i64 acc = 0;
+            IrValue* root = gepFoldRoot(c, src, &acc);
+            i32 ao = -1;
+            if (root != null && root->kind == IrValueKind::Inst &&
+                ((IrInst*)root)->opcode == IrOpcode::Alloca)
+                ao = allocaOffOf(c, root);
+            if (ao >= 0)
+            {
+                c->emit("\tleaq "); c->emitI64(acc - (i64)ao);
+                c->emit("(%rbp), "); c->emit(dreg); c->emitLine("");
+                return;
+            }
+            i32 ra = isVRegOperand(root) ? vmapFind(&c->vmap, root) : -1;
+            if (ra >= 0 && c->vregs[(usize)ra].phys >= 0)
+            {
+                c->emit("\tleaq "); c->emitI64(acc); c->emit("(");
+                c->emit(regName((u8)c->vregs[(usize)ra].phys)); c->emit("), ");
+                c->emit(dreg); c->emitLine("");
+                return;
+            }
         }
     }
     VReg* r = &c->vregs[(usize)vid];
@@ -850,6 +915,10 @@ pub void storeToVReg(EmitCtx* c, u32 vid, u8 sphys, u32 w)
 /* emit `op src, dst` where dst is phys gpr dphys */
 pub void emitOpReg(EmitCtx* c, str sop, u32 w, u8 srcPhys, u8 dstPhys)
 {
+    /* mov %r,%r is a no-op — skip it (byte-check, no str compare) */
+    if (srcPhys == dstPhys && sop.len == 3 && sop.ptr[0] == (u8)'m' &&
+        sop.ptr[1] == (u8)'o' && sop.ptr[2] == (u8)'v')
+        return;
     c->emit("\t"); c->emit(sop); c->emit(intSfx(regW(w))); c->emit(" ");
     c->emit(regForWidth(srcPhys, regW(w))); c->emit(", ");
     c->emit(regForWidth(dstPhys, regW(w))); c->emitLine("");

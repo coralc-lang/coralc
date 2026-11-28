@@ -42,7 +42,7 @@ import std::string { String };
 
 use muvm::target::primary::x86_64::linux::regs;
 use muvm::target::primary::x86_64::linux::linux { typeSizeBytes, typeIsSse };
-use muvm::target::primary::x86_64::linux::hostfeat { hostVecRegBytes, hostHasAvx, hostHasAvx2 };
+use muvm::target::primary::x86_64::linux::hostfeat { hostVecRegBytes, hostHasAvx, hostHasAvx2, hostHasAvx512, hostHasAvx512Bw };
 use muvm::target::primary::x86_64::linux::core {
     EmitCtx, VReg, Shape, TyClass, tyClassOf,
     isVRegOperand, vmapFind, loadToReg, storeToVReg,
@@ -54,7 +54,8 @@ use muvm::target::primary::x86_64::linux::core {
 
 /* scratch slot must hold three max-width vectors for the lane-wise
  * fallbacks (a, b, result) */
-pub const u32 SIMD_SCRATCH = 96;
+/* 3 x 64B: lane-wise fallback stages src/dst/scratch vectors */
+pub const u32 SIMD_SCRATCH = 192;
 
 /* ================= vector type helpers ================= */
 
@@ -116,15 +117,24 @@ void emitVecRegN(EmitCtx* c, u8 r, u32 nbytes)
 }
 
 /* may this host execute `vt` at its natural width? 256-bit integer
- * ops need AVX2, 256-bit fp ops need AVX; 512-bit (zmm/EVEX) is not
- * implemented yet. */
+ * ops need AVX2, 256-bit fp ops need AVX; 512-bit zmm needs AVX512F,
+ * and sub-dword lanes additionally need AVX512BW (not all AVX512
+ * parts have it — e.g. Skylake-X). zmm phys regs are limited to
+ * xmm0-15 (EVEX-encodable); regs 16-31 are not allocated. */
 bool simdWideOK(IrType* vt)
 {
     u32 nb = vt != null ? simdVecBytes(vt) : 0;
     if (nb <= 16) return true;
-    if (nb > 32) return false;
-    if (simdVecFloat(vt)) return hostHasAvx();
-    return hostHasAvx2();
+    if (nb > 64) return false;
+    if (nb <= 32)
+    {
+        if (simdVecFloat(vt)) return hostHasAvx();
+        return hostHasAvx2();
+    }
+    if (!hostHasAvx512()) return false;
+    if (!simdVecFloat(vt) && simdElemW(vt) <= 16 && !hostHasAvx512Bw())
+        return false;
+    return true;
 }
 
 /* emit the loud unsupported-width marker and bail */
@@ -135,44 +145,43 @@ void simdWideGuard(EmitCtx* c, IrType* vt)
     c->emit("B)\n");
 }
 
+/* unaligned mem<->vec move mnemonic at data width: EVEX needs the
+ * explicit -dqu64 form for zmm (bare vmovdqu is ymm-only). */
+void emitVecMovMem(EmitCtx* c, u32 nbytes)
+{
+    if (nbytes > 32) c->emit("\tvmovdqu64 ");
+    else if (nbytes > 16) c->emit("\tvmovdqu ");
+    else c->emit("\tmovups ");
+}
+
+/* aligned reg->reg vec move at data width */
+void emitVecMovRR(EmitCtx* c, u32 nbytes)
+{
+    if (nbytes > 32) c->emit("\tvmovdqa64 ");
+    else if (nbytes > 16) c->emit("\tvmovdqa ");
+    else c->emit("\tmovaps ");
+}
+
 /* reg -> -off(%rbp) vector store at data width (unaligned: spill
  * slots and scratch are only 8B-aligned) */
 void simdStoreRegMem(EmitCtx* c, u8 r, i32 off, u32 nbytes)
 {
-    if (nbytes > 16)
-    {
-        c->emit("\tvmovdqu "); emitVecRegN(c, r, nbytes); c->emit(", -");
-        c->emitI64((i64)off); c->emit("(%rbp)\n");
-        return;
-    }
-    c->emit("\tmovups "); emitXmmReg(c, r); c->emit(", -");
+    emitVecMovMem(c, nbytes); emitVecRegN(c, r, nbytes); c->emit(", -");
     c->emitI64((i64)off); c->emit("(%rbp)\n");
 }
 
 /* -off(%rbp) -> reg vector load at data width */
 void simdLoadMemReg(EmitCtx* c, i32 off, u8 r, u32 nbytes)
 {
-    if (nbytes > 16)
-    {
-        c->emit("\tvmovdqu -"); c->emitI64((i64)off); c->emit("(%rbp), ");
-        emitVecRegN(c, r, nbytes); c->emitLine("");
-        return;
-    }
-    c->emit("\tmovups -"); c->emitI64((i64)off); c->emit("(%rbp), ");
-    emitXmmReg(c, r); c->emitLine("");
+    emitVecMovMem(c, nbytes); c->emit("-"); c->emitI64((i64)off);
+    c->emit("(%rbp), "); emitVecRegN(c, r, nbytes); c->emitLine("");
 }
 
 /* reg -> reg vector move at data width */
 void simdMoveRegReg(EmitCtx* c, u8 src, u8 dst, u32 nbytes)
 {
-    if (nbytes > 16)
-    {
-        c->emit("\tvmovdqa "); emitVecRegN(c, src, nbytes); c->emit(", ");
-        emitVecRegN(c, dst, nbytes); c->emitLine("");
-        return;
-    }
-    c->emit("\tmovaps "); emitXmmReg(c, src); c->emit(", ");
-    emitXmmReg(c, dst); c->emitLine("");
+    emitVecMovRR(c, nbytes); emitVecRegN(c, src, nbytes); c->emit(", ");
+    emitVecRegN(c, dst, nbytes); c->emitLine("");
 }
 
 pub bool simdIsConstVec(IrValue* v)
@@ -254,7 +263,7 @@ pub void simdLoadVecW(EmitCtx* c, IrValue* v, u8 dst, u32 nbytes)
     }
     if (v->kind == IrValueKind::Global || v->kind == IrValueKind::Func)
     {
-        c->emit(wide ? "\tvmovdqu " : "\tmovups ");
+        emitVecMovMem(c, nbytes);
         emitRipSymName(c, v); c->emit("(%rip), ");
         emitVecRegN(c, dst, nbytes); c->emitLine("");
         return;
@@ -597,7 +606,7 @@ pub void simdSlowBin(EmitCtx* c, IrInst* inst)
     bool isMul = inst->opcode == IrOpcode::VecMul;
 
     u32 nb = simdVecBytes(vt);
-    if (nb > 32 || (nb > 16 && !simdWideOK(vt)))
+    if (nb > 64 || (nb > 16 && !simdWideOK(vt)))
     { simdWideGuard(c, vt); return; }
     /* one slot packs a, b, result ascending from rbp-S toward rbp —
      * each subsequent base is a SMALLER magnitude (higher address) */
@@ -658,7 +667,7 @@ pub void simdBroadcast(EmitCtx* c, IrInst* inst)
     IrType* vt = simdVecTy(inst);
     if (vt == null) { c->emit("\t# isel: simd broadcast bad type\n"); return; }
     u32 nb = simdVecBytes(vt);
-    if (nb > 16 && !hostHasAvx2()) { simdWideGuard(c, vt); return; }
+    if (nb > 16 && !simdWideOK(vt)) { simdWideGuard(c, vt); return; }
     u32 ew = simdElemW(vt);
     u32 dvid = c->vregFor(&inst->base);
     u8 useX = simdDstXmm(c, dvid);
@@ -912,7 +921,7 @@ pub void simdExtract(EmitCtx* c, IrInst* inst)
     /* dynamic index: lane-wise via memory — width-agnostic now that
      * simdVecToScratch spills the full vector; ymm needs AVX/AVX2
      * for the spill moves, zmm stays gated */
-    if (vecBytes > 32 || (vecBytes > 16 && !simdWideOK(vt)))
+    if (vecBytes > 64 || (vecBytes > 16 && !simdWideOK(vt)))
     { simdWideGuard(c, vt); return; }
     if (idx == null) { c->emit("\t# isel: simd extract no index\n"); return; }
 
@@ -1028,7 +1037,7 @@ pub void simdInsert(EmitCtx* c, IrInst* inst)
 
     /* dynamic index, i64/f64 lane, high-half lane, or oversized:
      * scratch path — memory-based, width-agnostic */
-    if (vecBytes > 32 || (vecBytes > 16 && !simdWideOK(vt)))
+    if (vecBytes > 64 || (vecBytes > 16 && !simdWideOK(vt)))
     { simdWideGuard(c, vt); return; }
     if (idx == null || scalar == null) { c->emit("\t# isel: simd insert bad ops\n"); return; }
 
@@ -1289,10 +1298,10 @@ pub void simdVecLoad(EmitCtx* c, IrInst* inst)
     u32 dvid = c->vregFor(&inst->base);
     u8 useX = simdDstXmm(c, dvid);
 
-    if (bytes == 16 || bytes == 32)
+    if (bytes == 16 || bytes == 32 || bytes == 64)
     {
-        bool wide = bytes == 32;
-        if (wide && !hostHasAvx())
+        bool wide = bytes > 16;
+        if (wide && !simdWideOK(vt))
         {
             c->emit("\t# isel: simd load oversized vector\n");
             return;
@@ -1300,7 +1309,7 @@ pub void simdVecLoad(EmitCtx* c, IrInst* inst)
         if (addr != null && (addr->kind == IrValueKind::Global ||
             addr->kind == IrValueKind::Func || addr->kind == IrValueKind::StringConst))
         {
-            c->emit(wide ? "\tvmovdqu " : "\tmovups ");
+            emitVecMovMem(c, bytes);
             emitRipSymName(c, addr); c->emit("(%rip), ");
             emitVecRegN(c, useX, bytes); c->emitLine("");
         }
@@ -1315,17 +1324,17 @@ pub void simdVecLoad(EmitCtx* c, IrInst* inst)
                 loadToReg(c, addr, regs::SCRATCH_B, 64);
                 addrR = regs::SCRATCH_B;
             }
-            c->emit(wide ? "\tvmovdqu (" : "\tmovups (");
+            emitVecMovMem(c, bytes); c->emit("(");
             c->emit(regName(addrR)); c->emit("), ");
             emitVecRegN(c, useX, bytes); c->emitLine("");
         }
         simdStoreVecW(c, dvid, useX, bytes);
         return;
     }
-    /* odd widths (17..31B) have no correct path: a 32B vector move
-     * would read/write past the object, and the xmm path truncates.
-     * Guard loudly rather than emit wrong code. */
-    if (bytes > 16 && bytes != 32)
+    /* odd widths (17..31B, 33..63B) have no correct path: a wider
+     * vector move would read/write past the object, and the xmm path
+     * truncates. Guard loudly rather than emit wrong code. */
+    if (bytes > 16 && bytes != 32 && bytes != 64)
     {
         c->emit("\t# isel: simd load odd vector width\n");
         return;
@@ -1379,20 +1388,19 @@ pub void simdVecStore(EmitCtx* c, IrInst* inst)
         addrR = regs::SCRATCH_B;
     }
 
-    if (bytes == 16 || bytes == 32)
+    if (bytes == 16 || bytes == 32 || bytes == 64)
     {
-        if (bytes == 32 && !hostHasAvx())
+        if (bytes > 16 && !simdWideOK(vt))
         {
             c->emit("\t# isel: simd store oversized vector\n");
             return;
         }
-        if (bytes == 32) c->emit("\tvmovdqu ");
-        else c->emit("\tmovups ");
+        emitVecMovMem(c, bytes);
         emitVecRegN(c, srcX, bytes); c->emit(", (");
         c->emit(regName(addrR)); c->emit(")"); c->emitLine("");
         return;
     }
-    if (bytes > 16 && bytes != 32)
+    if (bytes > 16 && bytes != 32 && bytes != 64)
     {
         c->emit("\t# isel: simd store odd vector width\n");
         return;
@@ -1443,7 +1451,7 @@ pub void simdCopyVec(EmitCtx* c, IrValue* src, u32 dstVid)
     u32 nb = 16;
     if (dr->type != null && dr->type->kind == IrTypeKind::Vector)
         nb = simdVecBytes(dr->type);
-    if (nb > 32 || (nb > 16 && !simdWideOK(dr->type)))
+    if (nb > 64 || (nb > 16 && !simdWideOK(dr->type)))
     { simdWideGuard(c, dr->type); return; }
     i32 svid = isVRegOperand(src) ? vmapFind(&c->vmap, src) : -1;
     if (svid >= 0 && c->vregs[(usize)svid].klass == 1)
@@ -1560,20 +1568,20 @@ pub u32 simdScratchSlots(EmitCtx* c, IrInst* inst)
 
 pub void simdVecOp(EmitCtx* c, IrInst* inst)
 {
-    /* width gate: 32B (ymm) covers the full op set — packed binops,
-     * fp arith, min/max, broadcast, mul/div/minmax via the
-     * width-aware lane-wise fallback, extract/insert/shuffle via
-     * xmm-view or scratch paths, and vector load/store. 512-bit
-     * zmm/EVEX is still pending — that keeps the loud guard. */
+    /* width gate: 32B (ymm) and 64B (zmm, AVX512F + BW for
+     * sub-dword lanes) cover the op set — packed binops, fp arith,
+     * min/max, broadcast, mul/div/minmax via the width-aware
+     * lane-wise fallback, extract/insert via scratch paths, vector
+     * load/store. Shuffle has no zmm packed form and self-guards;
+     * odd widths (17..31B, 33..63B) have no correct path. */
     IrType* wvt = simdVecTy(inst);
     u32 nb = wvt != null ? simdVecBytes(wvt) : 0;
-    if (nb > 32 || (nb > 16 && nb != 32))
+    if (nb > 64 || (nb > 16 && nb != 32 && nb != 64))
     {
-        /* >32B: zmm pending; 17..31B odd widths: no correct path */
         simdWideGuard(c, wvt);
         return;
     }
-    if (nb == 32)
+    if (nb == 32 || nb == 64)
     {
         bool ok = false;
         switch (inst->opcode)

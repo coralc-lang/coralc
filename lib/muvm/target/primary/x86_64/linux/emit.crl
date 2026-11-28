@@ -4,7 +4,7 @@ import muvm::irtypes {
     IrType, IrTypeKind, IrContext, IrGlobal, IrStringConst,
     IrArrayConst, IrStructConst, IrStructType
 };
-import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr };
+import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr, irOpcodeIsAtomic };
 import muvm::regalloc::graph { graphAssignNodes };
 import std::string { String };
 import std::mman { alloc, dealloc, copy };
@@ -18,13 +18,15 @@ use muvm::target::primary::x86_64::linux::prologue;
 
 use muvm::target::primary::x86_64::linux::core { EmitCtx, VReg, allocaOffOf, allocaSlotFor, argRegPhys, asmSymName, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFree };
 use muvm::target::primary::x86_64::linux::isel_int { iselAbs, iselAlu, iselBitop, iselCast, iselDivRem, iselICmp, iselMinMax, iselMulHi, iselSelect, iselShift };
-use muvm::target::primary::x86_64::linux::isel_mem { iselAlloca, iselGep, iselLoad, iselStore };
+use muvm::target::primary::x86_64::linux::isel_mem { iselAlloca, iselExtractValue, iselGep, iselInsertValue, iselLoad, iselStore };
 use muvm::target::primary::x86_64::linux::isel_float { iselFAbs, iselFArith, iselFCast, iselFCmp, iselFma };
 use muvm::target::primary::x86_64::linux::isel_term { emitBBLabelFor, emitPhiCopies, iselBr, iselCondBr, iselRet, iselSwitch };
 use muvm::target::primary::x86_64::linux::calls { iselCall };
 use muvm::target::primary::x86_64::linux::regalloc { runRegAlloc };
 use muvm::target::primary::x86_64::linux::simd { simdScratchSlots, simdVecOp, SIMD_SCRATCH };
 use muvm::target::primary::x86_64::linux::isel_asm { iselInlineAsm };
+use muvm::target::primary::x86_64::linux::isel_gc { iselGc };
+use muvm::target::primary::x86_64::linux::isel_atomic { iselAtomicRmw, iselAtomicCmpXchg };
 
 /* ================= top-level per-inst dispatch ================= */
 
@@ -83,6 +85,10 @@ pub bool emitInst(EmitCtx* ctx, IrInst* inst, String* err)
         IrOpcode::ExtractValue => { iselExtractValue(ctx, inst); return true; },
         IrOpcode::InsertValue => { iselInsertValue(ctx, inst); return true; },
         IrOpcode::Store => { iselStore(ctx, inst); return true; },
+        IrOpcode::AtomicLoad => { iselLoad(ctx, inst); return true; },
+        IrOpcode::AtomicStore => { iselStore(ctx, inst); return true; },
+        IrOpcode::AtomicRmw => { iselAtomicRmw(ctx, inst); return true; },
+        IrOpcode::AtomicCmpXchg => { iselAtomicCmpXchg(ctx, inst); return true; },
         IrOpcode::Gep => {
             u32 gv = ctx->vregFor(&inst->base);
             if (ctx->vregs[gv].noEmit != 0) return true;
@@ -101,6 +107,7 @@ pub bool emitInst(EmitCtx* ctx, IrInst* inst, String* err)
         },
         IrOpcode::Call => { iselCall(ctx, inst); return true; },
         IrOpcode::InlineAsm => { iselInlineAsm(ctx, inst); return true; },
+        IrOpcode::GcRoot | IrOpcode::GcWriteBarrier | IrOpcode::GcSafepoint => { iselGc(ctx, inst); return true; },
         IrOpcode::Phi => { return true; }, /* copies emitted on edges */
         IrOpcode::FAdd => { iselFArith(ctx, inst, "addss", "addsd"); return true; },
         IrOpcode::FSub => { iselFArith(ctx, inst, "subss", "subsd"); return true; },
@@ -178,7 +185,9 @@ pub bool funcHasCalls(IrFunc* f)
         {
             IrInst* inst = bb->insts[i];
             if (inst == null) continue;
-            if (inst->opcode == IrOpcode::Call || inst->opcode == IrOpcode::InlineAsm)
+            if (inst->opcode == IrOpcode::Call || inst->opcode == IrOpcode::InlineAsm ||
+                inst->opcode == IrOpcode::GcRoot || inst->opcode == IrOpcode::GcWriteBarrier ||
+                inst->opcode == IrOpcode::GcSafepoint || irOpcodeIsAtomic(inst->opcode))
                 return true;
         }
     }
@@ -370,7 +379,10 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
             IrInst* inst = bb->insts[i];
             if (inst == null) continue;
             if (inst->opcode == IrOpcode::Store || inst->opcode == IrOpcode::Call ||
-                inst->opcode == IrOpcode::InlineAsm)
+                inst->opcode == IrOpcode::InlineAsm || irOpcodeIsAtomic(inst->opcode) ||
+                inst->opcode == IrOpcode::Fence ||
+                inst->opcode == IrOpcode::GcRoot || inst->opcode == IrOpcode::GcWriteBarrier ||
+                inst->opcode == IrOpcode::GcSafepoint)
             { cn = 0; continue; }
             if (inst->opcode != IrOpcode::Load || inst->nops < 1) continue;
             /* aggregate loads yield the pointer itself, not loaded
@@ -548,6 +560,13 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
                 ec.allocaBytes = ec.allocaBytes + (i32)(SIMD_SCRATCH * sslots);
         }
     }
+
+    /* noEmit vregs (folded allocas/geps/icmp) emit no code — their
+     * phys home is never written. Runs AFTER all noEmit marking
+     * (alloca/gep folding happens post-regalloc). phys=-1 makes every
+     * reader fall through to loadToReg, which rematerializes. */
+    for (u32 vi = 0; vi < ec.nvregs; vi++)
+        if (ec.vregs[vi].noEmit != 0) ec.vregs[vi].phys = -1;
 
     ec.forceFrame = funcNeedsFrame(func);
     ec.hasCalls = funcHasCalls(func);

@@ -16,7 +16,7 @@ use muvm::target::primary::x86_64::linux::regs;
 use muvm::target::primary::x86_64::linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::linux::prologue;
 
-use muvm::target::primary::x86_64::linux::core { EmitCtx, allocaOffOf, allocaSlotFor, canonAddr, emitByteReg, emitOpReg, emitRipSymName, emitWordReg, gepConstOffset, gepFoldRoot, intSfx, isVRegOperand, loadToReg, regForWidth, regName, storeImmEncodable, storeToVReg, vmapFind };
+use muvm::target::primary::x86_64::linux::core { EmitCtx, allocaOffOf, allocaSlotFor, canonAddr, emitByteReg, emitOpReg, emitRipSymName, emitUnimplemented, emitWordReg, emitXmmReg, gepConstOffset, gepFoldRoot, intSfx, isVRegOperand, loadToReg, loadToXmm, regForWidth, regName, storeFromXmm, storeImmEncodable, storeToVReg, vmapFind };
 use muvm::target::primary::x86_64::linux::simd { simdVecLoad, simdVecStore };
 
 /* ================= concrete opcode selectors ================= */
@@ -169,6 +169,10 @@ pub void iselStore(EmitCtx* c, IrInst* inst)
         c->emitLine("\tpopq %rsi");
         return;
     }
+    /* remember for store->load forwarding (scalar stores only —
+     * vector/aggregate paths returned above) */
+    if (inst->nops > 1)
+        c->stRecord(canonAddr(c, addr), val, w);
     /* global/func/string address: fold to a RIP-relative store */
     if (addr != null && (addr->kind == IrValueKind::Global ||
         addr->kind == IrValueKind::Func || addr->kind == IrValueKind::StringConst))
@@ -244,6 +248,175 @@ pub void iselStore(EmitCtx* c, IrInst* inst)
     c->emit(", ("); c->emit(regName(addrR)); c->emit(")"); c->emitLine("");
 }
 
+
+/* byte offset of element/field `idx` inside aggregate type `at`.
+ * returns -1 for shapes we cannot price. */
+i64 aggIndexOff(EmitCtx* c, IrType* at, u32 idx)
+{
+    if (at == null) return -1;
+    if (at->kind == IrTypeKind::Ptr) at = at->elem;
+    if (at == null) return -1;
+    if (at->kind == IrTypeKind::Array || at->kind == IrTypeKind::Vector)
+    {
+        if (at->elem == null) return -1;
+        u64 esz = (u64)c->ictx->irTypeSizeOf(at->elem);
+        if (esz == 0) return -1;
+        return (i64)((u64)idx * esz);
+    }
+    if (at->kind == IrTypeKind::Union) return 0; /* all fields overlap */
+    if (at->kind == IrTypeKind::Struct)
+    {
+        if (idx >= at->nparams) return -1;
+        u64 off = 0;
+        bool packed = (at->tflags & 1) != 0;
+        for (u32 f = 0; f <= idx && f < at->nparams; f++)
+        {
+            IrType* ft = at->params[f];
+            if (!packed && ft != null)
+            {
+                u64 al = (u64)c->ictx->irTypeAlignOf(ft);
+                if (al > 1) off = (off + al - 1) / al * al;
+            }
+            if (f == idx) break;
+            if (ft != null) off += (u64)c->ictx->irTypeSizeOf(ft);
+        }
+        return (i64)off;
+    }
+    return -1;
+}
+
+/* extractvalue agg, idx — a typed load at the field offset. The
+ * aggregate operand is a pointer (alloca/global/insertvalue result). */
+pub void iselExtractValue(EmitCtx* c, IrInst* inst)
+{
+    if (inst->nops < 2) { emitUnimplemented(c, inst, null); return; }
+    IrValue* agg = inst->ops[0];
+    IrValue* ixv = inst->ops[1];
+    if (ixv == null || ixv->kind != IrValueKind::ConstInt)
+    { emitUnimplemented(c, inst, null); return; }
+    IrType* at = agg != null ? agg->type : null;
+    i64 off = aggIndexOff(c, at, (u32)(ixv->valData & 0xFFFFFFFF));
+    if (off < 0) { emitUnimplemented(c, inst, null); return; }
+    u32 dvid = c->vregFor(&inst->base);
+    u32 w = inst->base.type != null ? inst->base.type->width : 64;
+    bool isF = typeIsSse(inst->base.type);
+    /* address -> reg (phys home or scratch) */
+    i32 avid = isVRegOperand(agg) ? vmapFind(&c->vmap, agg) : -1;
+    u8 addrR;
+    if (avid >= 0 && c->vregs[(usize)avid].phys >= 0 &&
+        c->vregs[(usize)avid].klass != 1)
+        addrR = (u8)c->vregs[(usize)avid].phys;
+    else
+    {
+        loadToReg(c, agg, regs::SCRATCH_B, 64);
+        addrR = regs::SCRATCH_B;
+    }
+    if (isF)
+    {
+        /* float field: movss/movsd off(%addr), %xmm */
+        i32 dp = (i32)c->vregs[(usize)dvid].phys;
+        u8 dx = dp >= 0 ? (u8)dp : regs::XMM15;
+        c->emit("\t"); c->emit(w <= 32 ? "movss " : "movsd ");
+        if (off != 0) { c->emitI64(off); c->emit("("); }
+        else c->emit("(");
+        c->emit(regName(addrR)); c->emit("), ");
+        emitXmmReg(c, dx); c->emitLine("");
+        if (dp < 0) storeFromXmm(c, dvid, regs::XMM15, w);
+        return;
+    }
+    i32 dp = (i32)c->vregs[(usize)dvid].phys;
+    u8 useR = dp >= 0 ? (u8)dp : regs::SCRATCH_A;
+    c->emit("\t");
+    if (w <= 8) c->emit("movzbl ");
+    else if (w <= 16) c->emit("movzwl ");
+    else if (w <= 32) c->emit("movl ");
+    else c->emit("movq ");
+    if (off != 0) { c->emitI64(off); c->emit("("); }
+    else c->emit("(");
+    c->emit(regName(addrR)); c->emit("), ");
+    c->emit(regForWidth(useR, w <= 32 ? 32 : 64)); c->emitLine("");
+    if (dp < 0) storeToVReg(c, dvid, useR, w);
+}
+
+/* insertvalue agg, val, idx — store val at the field offset; the
+ * result IS the aggregate pointer so vregFor aliases it to ops[0]. */
+pub void iselInsertValue(EmitCtx* c, IrInst* inst)
+{
+    c->memClear();
+    if (inst->nops < 3) { emitUnimplemented(c, inst, null); return; }
+    IrValue* agg = inst->ops[0];
+    IrValue* val = inst->ops[1];
+    IrValue* ixv = inst->ops[2];
+    if (ixv == null || ixv->kind != IrValueKind::ConstInt)
+    { emitUnimplemented(c, inst, null); return; }
+    IrType* at = agg != null ? agg->type : null;
+    i64 off = aggIndexOff(c, at, (u32)(ixv->valData & 0xFFFFFFFF));
+    if (off < 0) { emitUnimplemented(c, inst, null); return; }
+    u32 w = val != null && val->type != null ? val->type->width : 64;
+    /* address -> reg */
+    i32 avid = isVRegOperand(agg) ? vmapFind(&c->vmap, agg) : -1;
+    u8 addrR;
+    if (avid >= 0 && c->vregs[(usize)avid].phys >= 0 &&
+        c->vregs[(usize)avid].klass != 1)
+        addrR = (u8)c->vregs[(usize)avid].phys;
+    else
+    {
+        loadToReg(c, agg, regs::SCRATCH_B, 64);
+        addrR = regs::SCRATCH_B;
+    }
+    /* const int store: imm if encodable */
+    if (val != null && val->kind == IrValueKind::ConstInt &&
+        storeImmEncodable(w, val->valData))
+    {
+        c->emit("\tmov"); c->emit(intSfx(w)); c->emit(" $");
+        if (w <= 32) c->emitU64(val->valData & 0xFFFFFFFFu);
+        else if ((i64)val->valData < 0) c->emitI64((i64)val->valData);
+        else c->emitU64(val->valData);
+        c->emit(", ");
+        if (off != 0) { c->emitI64(off); c->emit("("); }
+        else c->emit("(");
+        c->emit(regName(addrR)); c->emitLine(")");
+        return;
+    }
+    /* xmm value -> movss/movsd store */
+    i32 vvid = isVRegOperand(val) ? vmapFind(&c->vmap, val) : -1;
+    if (vvid >= 0 && c->vregs[(usize)vvid].klass == 1)
+    {
+        i32 vp = (i32)c->vregs[(usize)vvid].phys;
+        u8 vx = vp >= 0 ? (u8)vp : regs::XMM15;
+        if (vp < 0) loadToXmm(c, val, regs::XMM15, w);
+        c->emit("\t"); c->emit(w <= 32 ? "movss " : "movsd ");
+        emitXmmReg(c, vx); c->emit(", ");
+        if (off != 0) { c->emitI64(off); c->emit("("); }
+        else c->emit("(");
+        c->emit(regName(addrR)); c->emitLine(")");
+        return;
+    }
+    /* gpr value: phys home directly or via scratch */
+    if (vvid >= 0 && c->vregs[(usize)vvid].phys >= 0 &&
+        c->vregs[(usize)vvid].klass != 1)
+    {
+        u8 vp = (u8)c->vregs[(usize)vvid].phys;
+        c->emit("\tmov"); c->emit(intSfx(w)); c->emit(" ");
+        if (w <= 8) emitByteReg(c, vp);
+        else if (w <= 16) emitWordReg(c, vp);
+        else c->emit(regForWidth(vp, w <= 32 ? 32 : 64));
+        c->emit(", ");
+        if (off != 0) { c->emitI64(off); c->emit("("); }
+        else c->emit("(");
+        c->emit(regName(addrR)); c->emitLine(")");
+        return;
+    }
+    loadToReg(c, val, regs::SCRATCH_A, w);
+    c->emit("\tmov"); c->emit(intSfx(w)); c->emit(" ");
+    if (w <= 8) emitByteReg(c, regs::SCRATCH_A);
+    else if (w <= 16) emitWordReg(c, regs::SCRATCH_A);
+    else c->emit(regForWidth(regs::SCRATCH_A, w <= 32 ? 32 : 64));
+    c->emit(", ");
+    if (off != 0) { c->emitI64(off); c->emit("("); }
+    else c->emit("(");
+    c->emit(regName(addrR)); c->emitLine(")");
+}
 
 pub void iselGep(EmitCtx* c, IrInst* inst)
 {
