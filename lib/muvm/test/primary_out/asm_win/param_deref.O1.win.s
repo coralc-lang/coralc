@@ -1,0 +1,63 @@
+	.text
+	.globl	sum                             # -- Begin function sum
+	.p2align	4
+	.def	sum; .scl 2; .type 32; .endef
+sum:                                    # @sum
+	movq	%rcx, %rdi
+	movq	%rdx, %rsi
+# %bb.0:
+.LBB1_4:
+	xorl	%r8d, %r8d
+	xorl	%r9d, %r9d
+# %bb.1:
+.LBB1_5:
+	cmpq	%rsi, %r8
+	jl	.LBB1_6
+# %bb.3:
+.LBB1_7:
+	movq	%r9, %rax
+	retq
+# %bb.2:
+.LBB1_6:
+	movq	(%rdi), %rcx
+	leaq	(%r9,%rcx,1), %rax
+	leaq	1(%r8), %r9
+	movq	%r9, %r8
+	movq	%rax, %r9
+	jmp	.LBB1_5
+.Lfunc_end1:
+                                        # -- End function
+
+
+	.text
+	.globl	sumnd                           # -- Begin function sumnd
+	.p2align	4
+	.def	sumnd; .scl 2; .type 32; .endef
+sumnd:                                  # @sumnd
+	movq	%rcx, %rdi
+	movq	%rdx, %rsi
+# %bb.0:
+.LBB20_23:
+	xorl	%r8d, %r8d
+	xorl	%r9d, %r9d
+# %bb.1:
+.LBB20_24:
+	cmpq	%rsi, %r8
+	jl	.LBB20_25
+# %bb.3:
+.LBB20_26:
+	movq	%r9, %rax
+	retq
+# %bb.2:
+.LBB20_25:
+	movq	(%rdi), %rcx
+	leaq	(%r9,%rcx,1), %rax
+	leaq	1(%r8), %r9
+	movq	%r9, %r8
+	movq	%rax, %r9
+	jmp	.LBB20_24
+.Lfunc_end20:
+                                        # -- End function
+
+
+

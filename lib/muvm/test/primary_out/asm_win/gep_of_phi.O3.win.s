@@ -1,0 +1,33 @@
+	.text
+	.globl	main                            # -- Begin function main
+	.p2align	4
+	.def	main; .scl 2; .type 32; .endef
+main:                                   # @main
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$64, %rsp
+	movq	%rcx, %r8
+# %bb.0:
+.LBB1_3:
+	leaq	-32(%rbp), %rdi
+	leaq	-64(%rbp), %rsi
+	testq	%r8, %r8
+	jne	.LBB1_5
+	movq	%rdi, %r8
+	jmp	.LBB1_6
+# %bb.1:
+.LBB1_5:
+	movq	%rsi, %r8
+# %bb.2:
+.LBB1_6:
+	leaq	2(%r8), %r8
+	movq	$9, (%r8)
+	movl	$9, %eax
+	movq	%rbp, %rsp
+	popq	%rbp
+	retq
+.Lfunc_end1:
+                                        # -- End function
+
+
+
