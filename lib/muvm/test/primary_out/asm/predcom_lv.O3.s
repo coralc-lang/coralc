@@ -140,9 +140,10 @@ f:                                      # @f
 # %bb.6:
 .LBB1_60:
 	movq	(%r8), %r12
+	leaq	8(%r8), %r13
 	xorl	%r8d, %r8d
 	movq	%rsi, %rax
-	movq	%r15, %rdx
+	movq	%r13, %rdx
 	jmp	.LBB1_29
 .Lfunc_end1:
 	.size	f, .Lfunc_end1-f

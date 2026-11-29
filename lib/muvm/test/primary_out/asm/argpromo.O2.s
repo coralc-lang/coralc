@@ -63,20 +63,9 @@ kept:                                   # @kept
 	.type	use,@function
 use:                                    # @use
 	.cfi_startproc
-	pushq	%rbp
-	.cfi_def_cfa_offset 16
-	.cfi_offset %rbp, -16
-	movq	%rsp, %rbp
-	.cfi_def_cfa_register %rbp
-	subq	$16, %rsp
 # %bb.0:
 .LBB22_23:
-	leaq	-16(%rbp), %rdi
-	movq	$9, (%rdi)
 	movq	$85, %rax
-	movq	%rbp, %rsp
-	popq	%rbp
-	.cfi_restore %rbp
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end22:

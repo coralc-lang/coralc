@@ -19,17 +19,17 @@ main:                                   # @main
 	xorl	%esi, %esi
 	leaq	-16(%rbp), %r8
 # %bb.1:
-.LBB1_60:
+.LBB1_45:
 	movq	(%r8), %r9
 	addq	%r9, %rsi
 	addq	$1, %rax
 	leaq	1(%r8), %r9
 	cmpq	$10, %rax
-	jge	.LBB1_58
+	jge	.LBB1_46
 	movq	%r9, %r8
-	jmp	.LBB1_60
+	jmp	.LBB1_45
 # %bb.2:
-.LBB1_58:
+.LBB1_46:
 	movl	%esi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp
@@ -70,38 +70,6 @@ sum_of_n:                               # @sum_of_n
 	retq
 .Lfunc_end8:
 	.size	sum_of_n, .Lfunc_end8-sum_of_n
-	.cfi_endproc
-                                        # -- End function
-
-
-	.text
-	.globl	sum_no_invariant                # -- Begin function sum_no_invariant
-	.p2align	4
-	.type	sum_no_invariant,@function
-sum_no_invariant:                       # @sum_no_invariant
-	.cfi_startproc
-# %bb.0:
-.LBB26_29:
-	xorl	%ecx, %ecx
-	xorl	%r8d, %r8d
-	movq	%rdi, %r9
-# %bb.1:
-.LBB26_30:
-	movq	(%r9), %rax
-	addq	%rax, %r8
-	addq	$1, %rcx
-	leaq	1(%r9), %rax
-	cmpq	%rsi, %rcx
-	jge	.LBB26_31
-	movq	%rax, %r9
-	jmp	.LBB26_30
-# %bb.2:
-.LBB26_31:
-	movq	%r8, %rax
-	.cfi_def_cfa %rsp, 8
-	retq
-.Lfunc_end26:
-	.size	sum_no_invariant, .Lfunc_end26-sum_no_invariant
 	.cfi_endproc
                                         # -- End function
 

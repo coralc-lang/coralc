@@ -148,23 +148,36 @@ rangechain:                             # @rangechain
 	.cfi_startproc
 # %bb.0:
 .LBB83_85:
-	cmpq	$4, %rdi
-	jb	.LBB83_87
-# %bb.1:
-.LBB83_86:
-	cmpq	$8, %rdi
-	jb	.LBB83_88
-# %bb.4:
+	movq	%rdi, %r10
+	cmpq	$7, %r10
+	ja	.LBB83_89
+	leaq	.LJTI83_143(%rip), %r11
+	movslq	(%r11,%r10,4), %r10
+	addq	%r11, %r10
+	jmp	*%r10
+	.section	.rodata
+	.p2align	2
+.LJTI83_143:
+	.long .LBB83_87-.LJTI83_143
+	.long .LBB83_87-.LJTI83_143
+	.long .LBB83_87-.LJTI83_143
+	.long .LBB83_87-.LJTI83_143
+	.long .LBB83_88-.LJTI83_143
+	.long .LBB83_88-.LJTI83_143
+	.long .LBB83_88-.LJTI83_143
+	.long .LBB83_88-.LJTI83_143
+	.text
+# %bb.3:
 .LBB83_89:
 	movq	$3, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
-# %bb.2:
+# %bb.1:
 .LBB83_87:
 	movq	$1, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
-# %bb.3:
+# %bb.2:
 .LBB83_88:
 	movq	$2, %rax
 	.cfi_def_cfa %rsp, 8

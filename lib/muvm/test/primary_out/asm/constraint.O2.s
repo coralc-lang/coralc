@@ -147,12 +147,12 @@ fcmp:                                   # @fcmp
 	.type	chain,@function
 chain:                                  # @chain
 	.cfi_startproc
-	movq	%rsi, %r8
-	movq	%rdi, %rsi
-	movq	%rdx, %rdi
+	movq	%rdi, %r8
+	movq	%rsi, %rdi
+	movq	%rdx, %rsi
 # %bb.0:
 .LBB83_87:
-	cmpq	%r8, %rsi
+	cmpq	%rdi, %r8
 	jl	.LBB83_88
 # %bb.3:
 .LBB83_90:
@@ -161,17 +161,11 @@ chain:                                  # @chain
 	retq
 # %bb.1:
 .LBB83_88:
-	cmpq	%rdi, %r8
+	cmpq	%rsi, %rdi
 	jge	.LBB83_90
 # %bb.2:
 .LBB83_89:
-	cmpq	%rdi, %rsi
-	setl	%r8b
-	movzbl	%r8b, %r8d
-	cmpq	%rdi, %rsi
-	setge	%sil
-	movzbl	%sil, %esi
-	leaq	(%r8,%rsi,1), %rax
+	movq	$1, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end83:
@@ -181,37 +175,34 @@ chain:                                  # @chain
 
 
 	.text
-	.globl	eqsub                           # -- Begin function eqsub
+	.globl	uchain                          # -- Begin function uchain
 	.p2align	4
-	.type	eqsub,@function
-eqsub:                                  # @eqsub
+	.type	uchain,@function
+uchain:                                 # @uchain
 	.cfi_startproc
-	movq	%rsi, %r8
-	movq	%rdi, %rsi
-	movq	%rdx, %rdi
+	movq	%rdi, %r8
+	movq	%rsi, %rdi
+	movq	%rdx, %rsi
 # %bb.0:
-.LBB121_125:
-	cmpq	%r8, %rsi
-	je	.LBB121_126
+.LBB102_106:
+	cmpq	%rdi, %r8
+	jb	.LBB102_107
 # %bb.3:
-.LBB121_128:
+.LBB102_109:
 	xorl	%eax, %eax
 	.cfi_def_cfa %rsp, 8
 	retq
 # %bb.1:
-.LBB121_126:
-	cmpq	%rdi, %r8
-	jge	.LBB121_128
+.LBB102_107:
+	cmpq	%rsi, %rdi
+	ja	.LBB102_109
 # %bb.2:
-.LBB121_127:
-	cmpq	%rdi, %rsi
-	setl	%sil
-	movzbl	%sil, %esi
-	movl	%esi, %eax
+.LBB102_108:
+	movq	$2, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
-.Lfunc_end121:
-	.size	eqsub, .Lfunc_end121-eqsub
+.Lfunc_end102:
+	.size	uchain, .Lfunc_end102-uchain
 	.cfi_endproc
                                         # -- End function
 

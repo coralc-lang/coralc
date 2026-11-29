@@ -21,6 +21,7 @@ strred:                                 # @strred
 	imull	$8, %r8d, %eax
 	movq	%rdi, %r9
 	movq	%rax, %r11
+	movslq	%r11d, %r11
 	addq	%r11, %r9
 	movl	(%r9), %eax
 	addl	$1, %eax

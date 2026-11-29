@@ -98,17 +98,16 @@ loadp:                                  # @loadp
 	.type	multipred,@function
 multipred:                              # @multipred
 	.cfi_startproc
-	movq	%rsi, %r8
-	movq	%rdx, %r9
-	movq	%rdi, %rsi
+	movq	%rdi, %r9
+	movq	%rdx, %r8
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB64_69:
-	testq	%rsi, %rsi
+	testq	%r9, %r9
 	jne	.LBB64_92
 # %bb.1:
 .LBB64_70:
-	testq	%r8, %r8
+	testq	%rsi, %rsi
 	jne	.LBB64_92
 # %bb.2:
 .LBB64_73:
@@ -117,8 +116,8 @@ multipred:                              # @multipred
 	retq
 # %bb.3:
 .LBB64_92:
-	addq	$7, %r9
-	movq	%r9, (%rdi)
+	addq	$7, %r8
+	movq	%r8, (%rdi)
 	jmp	.LBB64_73
 .Lfunc_end64:
 	.size	multipred, .Lfunc_end64-multipred

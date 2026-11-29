@@ -7,36 +7,24 @@
 	.type	unsafe_div,@function
 unsafe_div:                             # @unsafe_div
 	.cfi_startproc
-	movq	%rdi, %r8
 	movq	%rsi, %r9
-	movl	%edx, %eax
+	movq	%rdi, %rsi
+	movl	%edx, %edi
 # %bb.0:
 .LBB1_5:
-	testl	%eax, %eax
-	jne	.LBB1_6
-# %bb.2:
-.LBB1_7:
-	movq	%r8, %rax
+	movq	%rsi, %rax
 	cqo
 	movq	%r9, %r10
 	idivq	%r10
-	movq	%rax, %rsi
-	addq	$2, %rsi
-	movq	%rsi, %rax
-# %bb.3:
-.LBB1_8:
+	movq	%rax, %r8
+	leaq	1(%r8), %rsi
+	addq	$2, %r8
+	movq	%r8, %rax
+	movq	%rsi, %r11
+	testq	%rdi, %rdi
+	cmovne	%r11, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
-# %bb.1:
-.LBB1_6:
-	movq	%r8, %rax
-	cqo
-	movq	%r9, %r10
-	idivq	%r10
-	movq	%rax, %rdi
-	addq	$1, %rdi
-	movq	%rdi, %rax
-	jmp	.LBB1_8
 .Lfunc_end1:
 	.size	unsafe_div, .Lfunc_end1-unsafe_div
 	.cfi_endproc

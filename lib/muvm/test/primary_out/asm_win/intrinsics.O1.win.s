@@ -3,53 +3,87 @@
 	.p2align	4
 	.def	__muvm_intrinsic_memcpy; .scl 2; .type 32; .endef
 __muvm_intrinsic_memcpy:                # @__muvm_intrinsic_memcpy
+	pushq	%rbp
+	movq	%rsp, %rbp
 	pushq	%rbx
 	pushq	%r12
 	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	subq	$24, %rsp
+	movdqa	%xmm15, 0(%rsp)
 	movq	%rcx, %rdi
 	movq	%rdx, %rsi
 # %bb.0:
-.LBB1_68:
+.LBB1_83:
 	movq	%r8, %rax
 	xorq	%rdx, %rdx
 	movq	$8, %r10
 	divq	%r10
 	movq	%rax, %r9
+	movq	%r8, %rdx
+	shr	$4, %rdx
+	leaq	(%rdx,%rdx,1), %rbx
 	imulq	$8, %r9, %rax
-	xorl	%edx, %edx
+	xorl	%r13d, %r13d
 # %bb.1:
-.LBB1_69:
-	cmpq	%r9, %rdx
-	jae	.Lphi1_79_f
-	jmp	.LBB1_70
-.Lphi1_79_f:
-	movq	%rax, %r9
+.LBB1_84:
+	cmpq	%rdx, %r13
+	jb	.LBB1_85
 # %bb.3:
-.LBB1_71:
-	cmpq	%r8, %r9
-	jb	.LBB1_72
+.LBB1_86:
+	cmpq	%r9, %rdx
+	jae	.Lphi1_108_f
+	jmp	.LBB1_87
+.Lphi1_108_f:
+	movq	%rax, %r9
 # %bb.5:
-.LBB1_73:
+.LBB1_88:
+	cmpq	%r8, %r9
+	jb	.LBB1_89
+# %bb.7:
+.LBB1_90:
+	movdqa	0(%rsp), %xmm15
+	leaq	-40(%rbp), %rsp
+	popq	%r15
+	popq	%r14
 	popq	%r13
 	popq	%r12
 	popq	%rbx
+	popq	%rbp
 	retq
 # %bb.2:
-.LBB1_70:
-	leaq	1(%rdx), %rbx
-	imulq	$8, %rdx, %r12
-	movq	%rdi, %rdx
-	movq	%r12, %r11
-	addq	%r11, %rdx
-	movq	%rsi, %r13
-	movq	%r12, %r11
-	addq	%r11, %r13
-	movq	(%r13), %r13
-	movq	%r13, (%rdx)
-	movq	%rbx, %rdx
-	jmp	.LBB1_69
+.LBB1_85:
+	leaq	1(%r13), %r14
+	imulq	$16, %r13
+	movq	%rdi, %r15
+	movq	%r13, %r11
+	addq	%r11, %r15
+	movq	%rsi, %r10
+	movq	%r13, %r11
+	addq	%r11, %r10
+	movq	%r10, -48(%rbp)
+	movq	-48(%rbp), %r11
+	movups	(%r11), %xmm0
+	movups	%xmm0, (%r15)
+	movq	%r14, %r13
+	jmp	.LBB1_84
 # %bb.4:
-.LBB1_72:
+.LBB1_87:
+	leaq	1(%rdx), %r12
+	imulq	$8, %rdx, %r13
+	movq	%rdi, %rdx
+	movq	%r13, %r11
+	addq	%r11, %rdx
+	movq	%rsi, %r14
+	movq	%r13, %r11
+	addq	%r11, %r14
+	movq	(%r14), %r14
+	movq	%r14, (%rdx)
+	movq	%r12, %rdx
+	jmp	.LBB1_86
+# %bb.6:
+.LBB1_89:
 	leaq	1(%r9), %rcx
 	movq	%rdi, %rdx
 	movq	%r9, %r11
@@ -60,7 +94,7 @@ __muvm_intrinsic_memcpy:                # @__muvm_intrinsic_memcpy
 	movzbl	(%rbx), %ebx
 	movb	%bl, (%rdx)
 	movq	%rcx, %r9
-	jmp	.LBB1_71
+	jmp	.LBB1_88
 .Lfunc_end1:
                                         # -- End function
 
@@ -70,9 +104,15 @@ __muvm_intrinsic_memcpy:                # @__muvm_intrinsic_memcpy
 	.p2align	4
 	.def	__muvm_intrinsic_memset; .scl 2; .type 32; .endef
 __muvm_intrinsic_memset:                # @__muvm_intrinsic_memset
+	pushq	%rbp
+	movq	%rsp, %rbp
 	pushq	%rbx
 	pushq	%r12
 	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	subq	$24, %rsp
+	movdqa	%xmm15, 0(%rsp)
 	movq	%rcx, %rdi
 	movl	%edx, %esi
 # %bb.0:
@@ -82,48 +122,75 @@ __muvm_intrinsic_memset:                # @__muvm_intrinsic_memset
 	movq	$8, %r10
 	divq	%r10
 	movq	%rax, %r9
+	movq	%r8, %rdx
+	shr	$4, %rdx
+	leaq	(%rdx,%rdx,1), %rbx
 	imulq	$8, %r9, %rax
-	movl	%esi, %edx
-	movzbl	%dl, %edx
+	movl	%esi, %r12d
+	movzbl	%r12b, %r12d
 	movabsq	$72340172838076673, %r11
-	imulq	%r11, %rdx
-	xorl	%ebx, %ebx
+	imulq	%r11, %r12
+	movq	%r12, %r10
+	movq	%r10, %xmm0
+	punpcklqdq	%xmm0, %xmm0
+	xorl	%r14d, %r14d
 # %bb.1:
 .LBB5_38:
-	cmpq	%r9, %rbx
-	jae	.Lphi5_54_f
-	jmp	.LBB5_39
-.Lphi5_54_f:
-	movq	%rax, %r9
+	cmpq	%rdx, %r14
+	jb	.LBB5_39
 # %bb.3:
 .LBB5_40:
-	cmpq	%r8, %r9
-	jb	.LBB5_41
+	cmpq	%r9, %rdx
+	jae	.Lphi5_69_f
+	jmp	.LBB5_41
+.Lphi5_69_f:
+	movq	%rax, %r9
 # %bb.5:
 .LBB5_42:
+	cmpq	%r8, %r9
+	jb	.LBB5_43
+# %bb.7:
+.LBB5_44:
+	movdqa	0(%rsp), %xmm15
+	leaq	-40(%rbp), %rsp
+	popq	%r15
+	popq	%r14
 	popq	%r13
 	popq	%r12
 	popq	%rbx
+	popq	%rbp
 	retq
 # %bb.2:
 .LBB5_39:
-	leaq	1(%rbx), %r12
-	imulq	$8, %rbx
-	movq	%rdi, %r13
-	movq	%rbx, %r11
-	addq	%r11, %r13
-	movq	%rdx, (%r13)
-	movq	%r12, %rbx
+	leaq	1(%r14), %r15
+	imulq	$16, %r14
+	movq	%rdi, %r10
+	movq	%r14, %r11
+	addq	%r11, %r10
+	movq	%r10, -48(%rbp)
+	movq	-48(%rbp), %r11
+	movups	%xmm0, (%r11)
+	movq	%r15, %r14
 	jmp	.LBB5_38
 # %bb.4:
 .LBB5_41:
+	leaq	1(%rdx), %r13
+	imulq	$8, %rdx
+	movq	%rdi, %r14
+	movq	%rdx, %r11
+	addq	%r11, %r14
+	movq	%r12, (%r14)
+	movq	%r13, %rdx
+	jmp	.LBB5_40
+# %bb.6:
+.LBB5_43:
 	leaq	1(%r9), %rcx
 	movq	%rdi, %rdx
 	movq	%r9, %r11
 	addq	%r11, %rdx
 	movb	%sil, (%rdx)
 	movq	%rcx, %r9
-	jmp	.LBB5_40
+	jmp	.LBB5_42
 .Lfunc_end5:
                                         # -- End function
 
@@ -136,18 +203,18 @@ __muvm_intrinsic_memcmp:                # @__muvm_intrinsic_memcmp
 	movq	%rcx, %rdi
 	movq	%rdx, %rsi
 # %bb.0:
-.LBB9_97:
+.LBB9_126:
 	xorl	%r9d, %r9d
 # %bb.1:
-.LBB9_98:
+.LBB9_127:
 	cmpq	%r8, %r9
-	jb	.LBB9_99
+	jb	.LBB9_128
 # %bb.5:
-.LBB9_102:
+.LBB9_131:
 	xorl	%eax, %eax
 	retq
 # %bb.2:
-.LBB9_99:
+.LBB9_128:
 	movq	%rdi, %rax
 	movq	%r9, %r11
 	addq	%r11, %rax
@@ -157,14 +224,14 @@ __muvm_intrinsic_memcmp:                # @__muvm_intrinsic_memcmp
 	movzbl	(%rax), %eax
 	movzbl	(%rcx), %ecx
 	cmpl	%ecx, %eax
-	jne	.LBB9_100
+	jne	.LBB9_129
 # %bb.4:
-.LBB9_101:
+.LBB9_130:
 	leaq	1(%r9), %rax
 	movq	%rax, %r9
-	jmp	.LBB9_98
+	jmp	.LBB9_127
 # %bb.3:
-.LBB9_100:
+.LBB9_129:
 	movzbl	%al, %eax
 	movzbl	%cl, %ecx
 	subl	%ecx, %eax
@@ -181,35 +248,35 @@ __muvm_intrinsic_strcmp:                # @__muvm_intrinsic_strcmp
 	movq	%rcx, %rdi
 	movq	%rdx, %rsi
 # %bb.0:
-.LBB13_120:
+.LBB13_149:
 	movq	%rdi, %r8
 	movq	%rsi, %r9
 # %bb.1:
-.LBB13_121:
+.LBB13_150:
 	movzbl	(%r8), %ecx
 	movzbl	(%r9), %eax
 	cmpl	%eax, %ecx
-	jne	.LBB13_122
+	jne	.LBB13_151
 	testl	%ecx, %ecx
-	jne	.LBB13_123
+	jne	.LBB13_152
 # %bb.4:
-.LBB13_124:
+.LBB13_153:
 	xorl	%eax, %eax
 	retq
 # %bb.2:
-.LBB13_122:
+.LBB13_151:
 	movzbl	%cl, %ecx
 	movzbl	%al, %eax
 	subl	%eax, %ecx
 	movl	%ecx, %eax
 	retq
 # %bb.3:
-.LBB13_123:
+.LBB13_152:
 	leaq	1(%r8), %rax
 	leaq	1(%r9), %rcx
 	movq	%rax, %r8
 	movq	%rcx, %r9
-	jmp	.LBB13_121
+	jmp	.LBB13_150
 .Lfunc_end13:
                                         # -- End function
 

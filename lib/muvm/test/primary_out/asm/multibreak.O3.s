@@ -46,7 +46,7 @@ ticket:                                 # @ticket
 .Lphi7_25_f:
 	movq	%r9, %rsi
 # %bb.4:
-.LBB7_41:
+.LBB7_192:
 	movq	%rsi, %rdi
 	movq	%rsi, %rdi
 	jmp	.LBB7_15
@@ -57,7 +57,7 @@ ticket:                                 # @ticket
 	cmpq	$3, %rsi
 	jne	.Lphi7_30_f
 	movq	%r9, %rsi
-	jmp	.LBB7_41
+	jmp	.LBB7_192
 .Lphi7_30_f:
 	movq	%r8, %rsi
 	movq	%rax, %r9

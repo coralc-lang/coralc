@@ -43,15 +43,10 @@ pick:                                   # @pick
 	.cfi_startproc
 # %bb.0:
 .LBB9_11:
-	testl	%edi, %edi
-	je	.LBB9_19
-	movq	$11, %rax
-	jmp	.LBB9_20
-# %bb.1:
-.LBB9_19:
 	movq	$22, %rax
-# %bb.2:
-.LBB9_20:
+	movq	$11, %r11
+	testq	%rdi, %rdi
+	cmovne	%r11, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end9:

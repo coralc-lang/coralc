@@ -7,28 +7,19 @@
 	.type	ld_diamond,@function
 ld_diamond:                             # @ld_diamond
 	.cfi_startproc
-	movl	%esi, %r9d
+	movq	%rdi, %r8
+	movl	%esi, %edi
 # %bb.0:
 .LBB2_5:
-	testl	%r9d, %r9d
-	jne	.LBB2_6
-# %bb.2:
-.LBB2_7:
-	movq	(%rdi), %r8
-	addq	$2, %r8
-	movq	%r8, %r9
-# %bb.3:
-.LBB2_8:
-	movq	(%rdi), %rdi
-	leaq	(%r9,%rdi,1), %rax
+	leaq	1(%r8), %r9
+	leaq	2(%r8), %rax
+	movq	%rax, %rsi
+	movq	%r9, %r11
+	testq	%rdi, %rdi
+	cmovne	%r11, %rsi
+	leaq	(%r8,%rsi,1), %rax
 	.cfi_def_cfa %rsp, 8
 	retq
-# %bb.1:
-.LBB2_6:
-	movq	(%rdi), %rsi
-	addq	$1, %rsi
-	movq	%rsi, %r9
-	jmp	.LBB2_8
 .Lfunc_end2:
 	.size	ld_diamond, .Lfunc_end2-ld_diamond
 	.cfi_endproc

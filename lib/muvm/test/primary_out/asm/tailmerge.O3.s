@@ -63,25 +63,12 @@ nomerge:                                # @nomerge
 	.type	phidest,@function
 phidest:                                # @phidest
 	.cfi_startproc
-	movq	%rdi, %r9
 	movq	%rsi, %rdi
 # %bb.0:
 .LBB40_43:
-	testq	%r9, %r9
-	jne	.LBB40_44
-# %bb.2:
-.LBB40_45:
-	movq	(%rdi), %r8
-	movq	%r8, %rax
-# %bb.3:
-.LBB40_46:
+	movq	%rdi, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
-# %bb.1:
-.LBB40_44:
-	movq	(%rdi), %rsi
-	movq	%rsi, %rax
-	jmp	.LBB40_46
 .Lfunc_end40:
 	.size	phidest, .Lfunc_end40-phidest
 	.cfi_endproc

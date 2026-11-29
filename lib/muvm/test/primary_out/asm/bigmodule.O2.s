@@ -261,25 +261,8 @@ count_bits:                             # @count_bits
 	.cfi_startproc
 # %bb.0:
 .LBB114_116:
-	movq	%rdi, %rsi
-	xorl	%r8d, %r8d
-# %bb.1:
-.LBB114_117:
-	testq	%rsi, %rsi
-	je	.LBB114_119
-# %bb.2:
-.LBB114_118:
-	movq	%rsi, %rax
-	andq	$1, %rax
-	leaq	(%r8,%rax,1), %r9
-	movq	%rsi, %r8
-	shr	$1, %r8
-	movq	%r8, %rsi
-	movq	%r9, %r8
-	jmp	.LBB114_117
-# %bb.3:
-.LBB114_119:
-	movq	%r8, %rax
+	movq	%rdi, %rax
+	popcntq	%rax, %rax
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end114:
@@ -355,23 +338,23 @@ big_switch:                             # @big_switch
 	movq	%rdi, %r10
 	cmpq	$9, %r10
 	ja	.LBB162_184
-	leaq	.LJTI162_359(%rip), %r11
+	leaq	.LJTI162_579(%rip), %r11
 	movslq	(%r11,%r10,4), %r10
 	addq	%r11, %r10
 	jmp	*%r10
 	.section	.rodata
 	.p2align	2
-.LJTI162_359:
-	.long .LBB162_174-.LJTI162_359
-	.long .LBB162_175-.LJTI162_359
-	.long .LBB162_176-.LJTI162_359
-	.long .LBB162_177-.LJTI162_359
-	.long .LBB162_178-.LJTI162_359
-	.long .LBB162_179-.LJTI162_359
-	.long .LBB162_180-.LJTI162_359
-	.long .LBB162_181-.LJTI162_359
-	.long .LBB162_182-.LJTI162_359
-	.long .LBB162_183-.LJTI162_359
+.LJTI162_579:
+	.long .LBB162_174-.LJTI162_579
+	.long .LBB162_175-.LJTI162_579
+	.long .LBB162_176-.LJTI162_579
+	.long .LBB162_177-.LJTI162_579
+	.long .LBB162_178-.LJTI162_579
+	.long .LBB162_179-.LJTI162_579
+	.long .LBB162_180-.LJTI162_579
+	.long .LBB162_181-.LJTI162_579
+	.long .LBB162_182-.LJTI162_579
+	.long .LBB162_183-.LJTI162_579
 	.text
 # %bb.11:
 .LBB162_184:
@@ -582,53 +565,33 @@ main:                                   # @main
 	.cfi_offset %r12, -16
 	pushq	%r13
 	.cfi_offset %r13, -24
-	pushq	%r14
-	.cfi_offset %r14, -32
-	subq	$8, %rsp
-	.cfi_def_cfa_offset 48
+	.cfi_def_cfa_offset 32
 # %bb.0:
 .LBB287_288:
-	movq	g(%rip), %r9
-	movq	%r9, %rbx
-	imulq	%r9, %rbx
-	movq	%r9, %r12
+	movq	g(%rip), %rsi
+	movq	%rsi, %rbx
+	imulq	%rsi, %rbx
+	movq	%rsi, %r12
 	imulq	%rbx, %r12
 	movq	$1071, %r13
-	movq	$462, %rsi
+	movq	$462, %rdi
 # %bb.1:
-.LBB287_468:
-	testq	%rsi, %rsi
-	jne	.LBB287_469
-	movq	$12345, %rsi
-	xorl	%r14d, %r14d
-	jmp	.LBB287_484
+.LBB287_425:
+	testq	%rdi, %rdi
+	je	.LBB287_472
 # %bb.2:
-.LBB287_469:
+.LBB287_426:
 	movq	%r13, %rax
 	cqo
-	movq	%rsi, %r10
+	movq	%rdi, %r10
 	idivq	%r10
-	movq	%rdx, %rax
-	movq	%rsi, %r10
+	movq	%rdx, %r8
+	movq	%rdi, %r10
 	movq	%r10, %r13
-	movq	%rax, %rsi
-	jmp	.LBB287_468
+	movq	%r8, %rdi
+	jmp	.LBB287_425
 # %bb.3:
-.LBB287_484:
-	testq	%rsi, %rsi
-	je	.LBB287_511
-# %bb.4:
-.LBB287_485:
-	movq	%rsi, %r8
-	andq	$1, %r8
-	leaq	(%r14,%r8,1), %rdi
-	movq	%rsi, %r8
-	shr	$1, %r8
-	movq	%r8, %rsi
-	movq	%rdi, %r14
-	jmp	.LBB287_484
-# %bb.5:
-.LBB287_511:
+.LBB287_472:
 	movq	$7, %rdi
 	call	big_switch
 	movq	%rax, %rdi
@@ -639,7 +602,7 @@ main:                                   # @main
 	addq	$140, %rsi
 	addq	$120, %rsi
 	addq	%r13, %rsi
-	addq	%r14, %rsi
+	addq	$6, %rsi
 	addq	$32, %rsi
 	addq	$140, %rsi
 	addq	%rsi, %rdi
@@ -651,9 +614,6 @@ main:                                   # @main
 	addq	$201, %rdi
 	andq	$255, %rdi
 	movl	%edi, %eax
-	addq	$8, %rsp
-	popq	%r14
-	.cfi_restore %r14
 	popq	%r13
 	.cfi_restore %r13
 	popq	%r12
