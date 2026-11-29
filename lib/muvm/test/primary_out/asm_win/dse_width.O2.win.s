@@ -1,0 +1,36 @@
+	.text
+	.globl	f                               # -- Begin function f
+	.p2align	4
+	.def	f; .scl 2; .type 32; .endef
+f:                                      # @f
+	pushq	%rbp
+	movq	%rsp, %rbp
+	subq	$16, %rsp
+# %bb.0:
+.LBB1_3:
+	leaq	-16(%rbp), %rdi
+	movq	$111, (%rdi)
+	movl	$7, (%rdi)
+	movq	(%rdi), %rdi
+	movl	%edi, %eax
+	movq	%rbp, %rsp
+	popq	%rbp
+	retq
+.Lfunc_end1:
+                                        # -- End function
+
+
+	.text
+	.globl	g                               # -- Begin function g
+	.p2align	4
+	.def	g; .scl 2; .type 32; .endef
+g:                                      # @g
+# %bb.0:
+.LBB12_14:
+	movl	$222, %eax
+	retq
+.Lfunc_end12:
+                                        # -- End function
+
+
+

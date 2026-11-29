@@ -1,0 +1,37 @@
+	.text
+	.globl	ss                              # -- Begin function ss
+	.p2align	4
+	.def	ss; .scl 2; .type 32; .endef
+ss:                                     # @ss
+	movq	%rcx, %rdi
+	movq	%rdx, %rsi
+# %bb.0:
+.LBB1_5:
+	xorl	%r9d, %r9d
+# %bb.1:
+.LBB1_6:
+	cmpq	%r8, %r9
+	jb	.LBB1_7
+# %bb.3:
+.LBB1_8:
+	retq
+# %bb.2:
+.LBB1_7:
+	movq	%rdi, %rax
+	movq	%r9, %r11
+	addq	%r11, %rax
+	movq	%rsi, %rcx
+	movq	%r9, %r11
+	addq	%r11, %rcx
+	movq	(%rax), %rdx
+	movq	%rdx, (%rcx)
+	movq	(%rcx), %rcx
+	movq	%rcx, (%rax)
+	leaq	1(%r9), %rax
+	movq	%rax, %r9
+	jmp	.LBB1_6
+.Lfunc_end1:
+                                        # -- End function
+
+
+

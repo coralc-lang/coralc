@@ -1,0 +1,184 @@
+	.text
+	.globl	multi                           # -- Begin function multi
+	.p2align	4
+	.def	multi; .scl 2; .type 32; .endef
+multi:                                  # @multi
+	pushq	%rbx
+	subq	$16, %rsp
+	movdqa	%xmm15, 0(%rsp)
+	movq	%rdx, %rsi
+	movq	%r8, %rdi
+# %bb.0:
+.LBB1_5:
+	leaq	71(%rdi), %rax
+	leaq	71(%rsi), %r8
+	cmpq	%rsi, %rax
+	setbe	%al
+	movzbl	%al, %eax
+	cmpq	%rdi, %r8
+	setbe	%r8b
+	movzbl	%r8b, %r8d
+	orl	%r8d, %eax
+	testl	%eax, %eax
+	je	.Lphi1_51_f
+	jmp	.LBB1_75
+.Lphi1_51_f:
+	xorl	%r8d, %r8d
+	movq	%rsi, %rax
+	movq	%rdi, %rdx
+# %bb.1:
+.LBB1_8:
+	cmpq	$64, %r8
+	jb	.LBB1_9
+# %bb.3:
+.LBB1_10:
+	xorl	%eax, %eax
+	movdqa	0(%rsp), %xmm15
+	addq	$16, %rsp
+	popq	%rbx
+	retq
+# %bb.2:
+.LBB1_9:
+	movq	(%rdx), %r9
+	movq	%r9, (%rax)
+	leaq	1(%r8), %r9
+	leaq	8(%rax), %rcx
+	leaq	8(%rdx), %rbx
+	movq	%r9, %r8
+	movq	%rcx, %rax
+	movq	%rbx, %rdx
+	jmp	.LBB1_8
+# %bb.4:
+.LBB1_75:
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	16(%rsi), %rsi
+	leaq	16(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	32(%rsi), %rsi
+	leaq	32(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	48(%rsi), %rsi
+	leaq	48(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	64(%rsi), %rsi
+	leaq	64(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	80(%rsi), %rsi
+	leaq	80(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	96(%rsi), %rsi
+	leaq	96(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	112(%rsi), %rsi
+	leaq	112(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	128(%rsi), %rsi
+	leaq	128(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	144(%rsi), %rsi
+	leaq	144(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	160(%rsi), %rsi
+	leaq	160(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	176(%rsi), %rsi
+	leaq	176(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	192(%rsi), %rsi
+	leaq	192(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	208(%rsi), %rsi
+	leaq	208(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	224(%rsi), %rsi
+	leaq	224(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	240(%rsi), %rsi
+	leaq	240(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	256(%rsi), %rsi
+	leaq	256(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	272(%rsi), %rsi
+	leaq	272(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	288(%rsi), %rsi
+	leaq	288(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	304(%rsi), %rsi
+	leaq	304(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	320(%rsi), %rsi
+	leaq	320(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	336(%rsi), %rsi
+	leaq	336(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	352(%rsi), %rsi
+	leaq	352(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	368(%rsi), %rsi
+	leaq	368(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	384(%rsi), %rsi
+	leaq	384(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	400(%rsi), %rsi
+	leaq	400(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	416(%rsi), %rsi
+	leaq	416(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	432(%rsi), %rsi
+	leaq	432(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	448(%rsi), %rsi
+	leaq	448(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	464(%rsi), %rsi
+	leaq	464(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	480(%rsi), %rsi
+	leaq	480(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	leaq	496(%rsi), %rsi
+	leaq	496(%rdi), %rdi
+	movups	(%rdi), %xmm0
+	movups	%xmm0, (%rsi)
+	jmp	.LBB1_10
+.Lfunc_end1:
+                                        # -- End function
+
+
+
