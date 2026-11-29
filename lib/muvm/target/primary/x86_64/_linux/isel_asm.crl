@@ -1,0 +1,914 @@
+/* gcc-style extended inline asm for the primary backend.
+ *
+ * The IR carries the template text (inst->asmString, AT&T syntax),
+ * a constraint list (inst->asmConstraints, one entry per operand) and
+ * a clobber list (inst->asmClobbers). Operands are IR values: vregs
+ * with a phys home use it directly, spilled vregs go through a scratch
+ * register (R10 or a pushed callee-saved reg) or their spill slot for
+ * "m" constraints. Values live across the asm are kept out of
+ * caller-saved regs by the regalloc call-clobber rule (InlineAsm is
+ * treated like Call there), and callee-saved clobbers are rejected —
+ * the template could trash a register the function must preserve.
+ */
+
+import muvm::irtypes {
+    IrFunc, IrInst, IrValue, IrValueKind, IrType, IrTypeKind
+};
+import muvm::assembly::common { parseConstraints, AsmConstraint, AsmConClass, AsmParseError };
+use muvm::target::primary::x86_64::_linux::core {
+    EmitCtx, VReg, isVRegOperand, loadToReg, loadToXmm,
+    storeToVReg, storeFromXmm, spillOff, regName, regForWidth, emitOpReg,
+    emitXmmReg, vmapFind, intSfx, emitByteReg, emitWordReg
+};
+use muvm::target::primary::x86_64::_linux::regs;
+
+/* operand plan kinds */
+const u8 AK_NONE = 0;    // tied operand resolved in pass 2
+const u8 AK_VREG = 1;    // value already lives in loc (its phys home)
+const u8 AK_MEM = 2;     // spill-slot memory operand "-off(%rbp)"
+const u8 AK_SCRATCH = 3; // spilled value loaded into loc (scratch reg)
+const u8 AK_IMM = 4;     // substitution is literal text ("$42")
+const u8 AK_XMM = 5;     // xmm phys home
+const u8 AK_XSCRATCH = 6;// spilled xmm loaded into XMM15
+const u8 AK_MEMREG = 7;  // "m" through a pointer register: "(%loc)"
+const u8 AK_FIXED = 8;   // ConRegName: value must sit in loc
+const u8 AK_PTRVAL = 9; // ptr+out: loc=valreg(pointee), loc2=ptrreg
+
+void asmFail(EmitCtx* c, str msg)
+{
+    c->emit("\t# inline asm: "); c->emit(msg); c->emitLine("");
+    c->emitLine("\tud2");
+}
+
+/* map a clobber register name to a phys index.
+ * returns -1 for names we don't track (xmm, segment, flags...). */
+i32 asmRegPhys(str name)
+{
+    usize a = 0;
+    if (name.len > 0 && name.ptr[0] == '%') a = 1;
+    usize n = name.len - a;
+    if (n == 0) return -1;
+    const u8* p = name.ptr + a;
+    /* r8..r15 with any size suffix (r8, r8d, r8w, r8b) */
+    if (p[0] == 'r' && n >= 2 && p[1] >= '0' && p[1] <= '9')
+    {
+        u32 d = (u32)(p[1] - '0');
+        if (n >= 3 && p[2] >= '0' && p[2] <= '9')
+            d = d * 10 + (u32)(p[2] - '0');
+        if (d >= 8 && d <= 15) return (i32)d;
+        return -1;
+    }
+    /* legacy names: dispatch on length then compare bytes directly —
+     * no string allocation or equals() calls in this hot path */
+    u8 c0 = p[0];
+    if (n == 2)
+    {
+        u8 c1 = p[1];
+        /* ax cx dx bx sp bp si di al cl dl bl spl? no — spl is 3 */
+        if (c1 == 'x')
+        {
+            if (c0 == 'a') return 0;
+            if (c0 == 'c') return 1;
+            if (c0 == 'd') return 2;
+            if (c0 == 'b') return 3;
+        }
+        if (c1 == 'p')
+        {
+            if (c0 == 's') return 4;
+            if (c0 == 'b') return 5;
+        }
+        if (c1 == 'i')
+        {
+            if (c0 == 's') return 6;
+            if (c0 == 'd') return 7;
+        }
+        if (c1 == 'l')
+        {
+            if (c0 == 'a') return 0;
+            if (c0 == 'c') return 1;
+            if (c0 == 'd') return 2;
+            if (c0 == 'b') return 3;
+        }
+        return -1;
+    }
+    if (n == 3)
+    {
+        /* eax ecx edx ebx esp ebp esi edi spl bpl sil dil */
+        if (p[0] == 'e')
+        {
+            if (p[1] == 'a' && p[2] == 'x') return 0;
+            if (p[1] == 'c' && p[2] == 'x') return 1;
+            if (p[1] == 'd' && p[2] == 'x') return 2;
+            if (p[1] == 'b' && p[2] == 'x') return 3;
+            if (p[1] == 's' && p[2] == 'p') return 4;
+            if (p[1] == 'b' && p[2] == 'p') return 5;
+            if (p[1] == 's' && p[2] == 'i') return 6;
+            if (p[1] == 'd' && p[2] == 'i') return 7;
+            return -1;
+        }
+        /* spl bpl sil dil */
+        if (p[1] == 'p' && p[2] == 'l')
+        {
+            if (c0 == 's') return 4;
+            if (c0 == 'b') return 5;
+        }
+        if (p[1] == 'i' && p[2] == 'l')
+        {
+            if (c0 == 's') return 6;
+            if (c0 == 'd') return 7;
+        }
+        return -1;
+    }
+    if (n == 4)
+    {
+        /* rax rcx rdx rbx rsp rbp rsi rdi */
+        if (c0 == 'r' && p[3] == 'x')
+        {
+            if (p[1] == 'a') return 0;
+            if (p[1] == 'c') return 1;
+            if (p[1] == 'd') return 2;
+            if (p[1] == 'b') return 3;
+        }
+        if (c0 == 'r' && p[3] == 'p')
+        {
+            if (p[1] == 's') return 4;
+            if (p[1] == 'b') return 5;
+        }
+        if (c0 == 'r' && p[3] == 'i')
+        {
+            if (p[1] == 's') return 6;
+            if (p[1] == 'd') return 7;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/* constraint letter -> required phys reg for ConRegName, or -1 */
+i32 asmFixedPhys(str letter)
+{
+    if (letter.len == 0) return -1;
+    u8 ch = letter.ptr[0];
+    if (ch == 'a') return 0;
+    if (ch == 'b') return 3;
+    if (ch == 'c') return 1;
+    if (ch == 'd') return 2;
+    if (ch == 'S') return 6;
+    if (ch == 'D') return 7;
+    return -1;
+}
+
+/* register name at an explicit width for substitution text */
+str regNameWidth(u8 r, u32 w)
+{
+    if (w <= 8)
+    {
+        switch (r)
+        {
+            0 => { return "%al"; },
+            1 => { return "%cl"; },
+            2 => { return "%dl"; },
+            3 => { return "%bl"; },
+            4 => { return "%spl"; },
+            5 => { return "%bpl"; },
+            6 => { return "%sil"; },
+            7 => { return "%dil"; },
+            else => {
+                if (r >= 8 && r <= 15)
+                {
+                    /* %r8b etc — single digit for r8..r9 */
+                    u8[8] buf;
+                    buf[0] = '%'; buf[1] = 'r';
+                    if (r >= 10) buf[2] = (u8)('0' + (r / 10));
+                    buf[r >= 10 ? 3 : 2] = (u8)('0' + (r % 10));
+                    buf[(r >= 10 ? 3 : 2) + 1] = 'b';
+                    buf[(r >= 10 ? 3 : 2) + 2] = 0;
+                    return str::fromParts((const u8*)buf, (usize)((r >= 10 ? 4 : 3) + 1));
+                }
+                return regName(r);
+            }
+        }
+    }
+    if (w <= 16)
+    {
+        switch (r)
+        {
+            0 => { return "%ax"; }, 1 => { return "%cx"; }, 2 => { return "%dx"; },
+            3 => { return "%bx"; }, 4 => { return "%sp"; }, 5 => { return "%bp"; },
+            6 => { return "%si"; }, 7 => { return "%di"; },
+            else => {
+                if (r >= 8 && r <= 15)
+                {
+                    u8[8] buf;
+                    buf[0] = '%'; buf[1] = 'r';
+                    if (r >= 10) buf[2] = (u8)('0' + (r / 10));
+                    buf[r >= 10 ? 3 : 2] = (u8)('0' + (r % 10));
+                    buf[(r >= 10 ? 3 : 2) + 1] = 'w';
+                    buf[(r >= 10 ? 3 : 2) + 2] = 0;
+                    return str::fromParts((const u8*)buf, (usize)((r >= 10 ? 4 : 3) + 1));
+                }
+                return regName(r);
+            }
+        }
+    }
+    if (w <= 32)
+    {
+        /* reuse regForWidth's 32-bit table */
+        return regForWidth(r, 32);
+    }
+    return regName(r);
+}
+
+/* value width in bits for substitution (pointee width for ptr operands,
+ * matching gcc's `=q` on `u8` -> %al behaviour) */
+u32 asmValWidth(IrValue* v)
+{
+    if (v == null || v->type == null) return 64;
+    IrType* t = v->type;
+    if (t->kind == IrTypeKind::Int && t->width > 0) return t->width;
+    if (t->kind == IrTypeKind::Ptr && t->elem != null && t->elem->width > 0)
+        return t->elem->width;
+    return 64;
+}
+
+pub void iselInlineAsm(EmitCtx* c, IrInst* inst)
+{
+    /* the template can write memory — invalidate load-CSE and the
+     * store->load forwarding table (same barrier as Call/Store) */
+    c->memClear();
+    u32 nops = inst->nops;
+    AsmConstraint[24] cc;
+    AsmParseError perr = AsmParseError { .msg = "", .lineNo = 0 };
+    u32 nc = parseConstraints(inst->asmConstraints, cc, 24, &perr);
+    if (nc == 0xFFFF || nc != nops || nops > 24)
+    {
+        if (nc == 0xFFFF && !perr.msg.isEmpty()) asmFail(c, perr.msg);
+        else asmFail(c, "constraint/operand count mismatch");
+        return;
+    }
+
+    /* clobber check: callee-saved regs are live across the asm (the
+     * function saved them in the prologue) — the template must not
+     * name them. Caller-saved clobbers are safe: regalloc already
+     * keeps live-across values out of caller-saved regs for InlineAsm. */
+    {
+        str cb = inst->asmClobbers;
+        usize ci = 0;
+        bool bad = false;
+        str badName = "";
+        while (ci < cb.len && !bad)
+        {
+            usize st = ci;
+            while (ci < cb.len && cb.ptr[ci] != ',') ci++;
+            usize en = ci;
+            usize a = st;
+            while (a < en && (cb.ptr[a] == ' ' || cb.ptr[a] == '\t')) a++;
+            while (en > a && (cb.ptr[en - 1] == ' ' || cb.ptr[en - 1] == '\t')) en--;
+            if (en > a)
+            {
+                str nm = str::fromParts((const u8*)(cb.ptr + a), en - a);
+                if (!nm.equals("memory") && !nm.equals("cc") &&
+                    !nm.equals("dirflag"))
+                {
+                    i32 pr = asmRegPhys(nm);
+                    if (pr >= 0 && pr < 16 && regs::regIsCalleeSaved((u8)pr))
+                    { bad = true; badName = nm; }
+                }
+            }
+            if (ci < cb.len) ci++;
+        }
+        if (bad)
+        {
+            c->emit("\t# inline asm: clobber of callee-saved register ");
+            c->emit(badName); c->emitLine("");
+            c->emitLine("\tud2");
+            return;
+        }
+    }
+
+    /* ---- pass 1: pick a location for every operand ----------------- */
+    u8[24] kind; i32[24] loc; i32[24] loc2; i32[24] vid;
+    bool[24] isOut; bool[24] isInOut; str[24] sub;
+    u8[8] gpool; u32 ngpool = 0;      /* gpr scratch regs in use */
+    bool xmm15Used = false;
+    /* gpr phys regs already spoken for: operand homes + fixed-reg
+     * constraints — the scratch pool must never hand these out */
+    bool[16] usedG;
+    for (u32 ui = 0; ui < 16; ui++) usedG[ui] = false;
+    for (u32 k = 0; k < nops; k++)
+    {
+        IrValue* uv = inst->ops[k];
+        if (uv != null && isVRegOperand(uv))
+        {
+            i32 uvv = vmapFind(&c->vmap, uv);
+            if (uvv >= 0 && c->vregs[(usize)uvv].phys >= 0 &&
+                c->vregs[(usize)uvv].klass != 1)
+                usedG[c->vregs[(usize)uvv].phys] = true;
+        }
+        if (cc[k].cls == AsmConClass::ConRegName && cc[k].regName.len > 0 &&
+            !cc[k].regName.equals("q"))
+        {
+            i32 fr = asmFixedPhys(cc[k].regName);
+            if (fr >= 0) usedG[fr] = true;
+        }
+    }
+    bool failed = false;
+    str failMsg = "";
+
+    /* phys homes already claimed by operands (for ConRegName conflict
+     * detection: a fixed-reg operand must not steal another operand's
+     * home while that operand is still needed) */
+    for (u32 k = 0; k < nops; k++) { kind[k] = AK_NONE; loc[k] = -1; loc2[k] = -1; vid[k] = -1; sub[k] = ""; isOut[k] = false; isInOut[k] = false; }
+
+    for (u32 k = 0; k < nops && !failed; k++)
+    {
+        AsmConstraint cn = cc[k];
+        isOut[k] = cn.isOut || cn.isInOut;
+        isInOut[k] = cn.isInOut;
+        IrValue* v = k < inst->nops ? inst->ops[k] : null;
+        i32 vv = -1;
+        if (v != null && isVRegOperand(v)) vv = vmapFind(&c->vmap, v);
+        bool isPtr = v != null && v->type != null && v->type->kind == IrTypeKind::Ptr;
+        bool xmmVal = vv >= 0 && c->vregs[(usize)vv].klass == 1;
+
+        if (cn.cls == AsmConClass::ConTied) continue; /* pass 2 */
+
+        if (cn.cls == AsmConClass::ConImm)
+        {
+            if (v != null && v->kind == IrValueKind::ConstInt)
+            {
+                kind[k] = AK_IMM;
+                /* "$N" — emit via a small buffer */
+                i64 iv = (i64)v->valData;
+                u8[24] buf; u32 bi = 0;
+                buf[bi++] = '$';
+                if (iv < 0) { buf[bi++] = '-'; iv = -iv; }
+                /* decimal */
+                u8[20] tmp; u32 tn = 0;
+                if (iv == 0) tmp[tn++] = '0';
+                while (iv > 0) { tmp[tn++] = (u8)('0' + (iv % 10)); iv /= 10; }
+                while (tn > 0) buf[bi++] = tmp[--tn];
+                buf[bi] = 0;
+                sub[k] = str::fromParts((const u8*)buf, (usize)bi);
+            }
+            else if (v == null)
+            {
+                kind[k] = AK_IMM; sub[k] = "$0";
+            }
+            else
+            {
+                /* non-constant "i": fall back to a register operand */
+                u8 r = asmTakeGpr(c, &gpool[0], &ngpool, &failed, &failMsg, &usedG[0]);
+                if (failed) break;
+                kind[k] = AK_SCRATCH; loc[k] = (i32)r; vid[k] = vv;
+                sub[k] = regName(r);
+            }
+            continue;
+        }
+
+        if (cn.cls == AsmConClass::ConMem)
+        {
+            bool isAddr = isPtr || (v != null &&
+                (v->kind == IrValueKind::Global || v->kind == IrValueKind::Func ||
+                 v->kind == IrValueKind::StringConst));
+            if (isAddr)
+            {
+                /* pointer/address operand: the memory is *(ptr) —
+                 * address must sit in a register */
+                i32 ph = vv >= 0 ? c->vregs[(usize)vv].phys : -1;
+                if (ph >= 0 && c->vregs[(usize)vv].klass != 1)
+                {
+                    kind[k] = AK_MEMREG; loc[k] = ph; vid[k] = vv;
+                    /* build "0(%r)" text */
+                    str rn = regName((u8)ph);
+                    u8[24] buf; u32 bi = 0;
+                    buf[bi++] = '0'; buf[bi++] = '(';
+                    for (usize ci = 0; ci < rn.len; ci++) buf[bi++] = rn.ptr[ci];
+                    buf[bi++] = ')'; buf[bi] = 0;
+                    sub[k] = str::fromParts((const u8*)buf, (usize)bi);
+                }
+                else
+                {
+                    u8 r = asmTakeGpr(c, &gpool[0], &ngpool, &failed, &failMsg, &usedG[0]);
+                    if (failed) break;
+                    kind[k] = AK_MEMREG; loc[k] = (i32)r; vid[k] = vv;
+                    str rn = regName(r);
+                    u8[24] buf; u32 bi = 0;
+                    buf[bi++] = '0'; buf[bi++] = '(';
+                    for (usize ci = 0; ci < rn.len; ci++) buf[bi++] = rn.ptr[ci];
+                    buf[bi++] = ')'; buf[bi] = 0;
+                    sub[k] = str::fromParts((const u8*)buf, (usize)bi);
+                }
+            }
+            else if (vv >= 0 && c->vregs[(usize)vv].slot >= 0)
+            {
+                /* non-pointer "m": the vreg's spill slot IS the memory.
+                 * If the value lives in a phys reg we store it there
+                 * before the asm (and reload after for outputs). */
+                kind[k] = AK_MEM; vid[k] = vv;
+                i64 off = (i64)spillOff(c, c->vregs[(usize)vv].slot);
+                if (off < 0) off = -off;
+                u8[24] buf; u32 bi = 0;
+                buf[bi++] = '-';
+                u8[20] tmp; u32 tn = 0;
+                if (off == 0) tmp[tn++] = '0';
+                while (off > 0) { tmp[tn++] = (u8)('0' + (off % 10)); off /= 10; }
+                while (tn > 0) buf[bi++] = tmp[--tn];
+                str tail = "(%rbp)";
+                for (usize ci = 0; ci < tail.len; ci++) buf[bi++] = tail.ptr[ci];
+                buf[bi] = 0;
+                sub[k] = str::fromParts((const u8*)buf, (usize)bi);
+            }
+            else
+            {
+                failed = true; failMsg = "memory constraint on non-memory operand";
+            }
+            continue;
+        }
+
+        if (cn.cls == AsmConClass::ConImm || cn.cls == AsmConClass::ConUnknown)
+        {
+            failed = true; failMsg = "unsupported constraint class";
+            continue;
+        }
+
+        /* pointer-model: a ptr-typed operand with an output constraint
+         * ("=" or "+") names the POINTEE, not the pointer — gcc semantics
+         * used throughout the test-suite ("+r" on `ptr %p` does
+         * `addq $2, (%p)`). The pointer is pinned in loc2, the pointee
+         * value rides in loc; "+" preloads it, both write back through
+         * the pointer afterwards. */
+        if (isPtr && isOut[k] &&
+            (cn.cls == AsmConClass::ConGeneral || cn.cls == AsmConClass::ConRegName))
+        {
+            /* value register: fixed phys for ConRegName, else scratch */
+            i32 vreg = -1;
+            if (cn.cls == AsmConClass::ConRegName && cn.regName.len > 0 &&
+                !cn.regName.equals("q"))
+            {
+                vreg = asmFixedPhys(cn.regName);
+                if (vreg < 0) { failed = true; failMsg = "bad register constraint"; break; }
+            }
+            else
+            {
+                u8 r = asmTakeGpr(c, &gpool[0], &ngpool, &failed, &failMsg, &usedG[0]);
+                if (failed) break;
+                vreg = (i32)r;
+            }
+            /* pointer register: the vreg's own phys home when possible,
+             * else another scratch */
+            i32 preg = -1;
+            if (vv >= 0 && c->vregs[(usize)vv].phys >= 0 &&
+                c->vregs[(usize)vv].klass != 1 &&
+                c->vregs[(usize)vv].phys != vreg)
+                preg = c->vregs[(usize)vv].phys;
+            else
+            {
+                u8 r = asmTakeGpr(c, &gpool[0], &ngpool, &failed, &failMsg, &usedG[0]);
+                if (failed) break;
+                preg = (i32)r;
+            }
+            kind[k] = AK_PTRVAL; loc[k] = vreg; loc2[k] = preg; vid[k] = vv;
+            u32 pw = asmPtrPointeeWidth(v);
+            sub[k] = regNameWidth((u8)vreg,
+                cn.cls == AsmConClass::ConRegName ? pw : 64);
+            continue;
+        }
+
+        /* register-ish constraints: ConGeneral ("r"), ConRegName
+         * ("a","b","c","d","S","D","q"), ConFloat ("f") */
+        bool wantXmm = xmmVal || cn.cls == AsmConClass::ConFloat;
+        if (wantXmm && !xmmVal && vv >= 0 && c->vregs[(usize)vv].klass != 1)
+        {
+            /* "f" on an integer value: bitcast through gpr is more
+             * trouble than it's worth — reject loudly */
+            failed = true; failMsg = "float constraint on integer operand";
+            continue;
+        }
+
+        i32 req = -1;
+        if (cn.cls == AsmConClass::ConRegName && cn.regName.len > 0 &&
+            !cn.regName.equals("q"))
+            req = asmFixedPhys(cn.regName);
+
+        if (req >= 0)
+        {
+            /* does req collide with another operand's phys home? */
+            for (u32 j = 0; j < k; j++)
+            {
+                if (vid[j] >= 0 && kind[j] == AK_VREG && loc[j] == req)
+                { failed = true; failMsg = "fixed-register constraint conflicts with live operand"; break; }
+            }
+            if (failed) break;
+            /* also check later operands not yet planned */
+            for (u32 j = k + 1; j < nops; j++)
+            {
+                if (cc[j].cls == AsmConClass::ConTied) continue;
+                IrValue* ov = inst->ops[j];
+                if (ov != null && isVRegOperand(ov))
+                {
+                    i32 ovv = vmapFind(&c->vmap, ov);
+                    if (ovv >= 0 && c->vregs[(usize)ovv].phys == req &&
+                        c->vregs[(usize)ovv].klass != 1)
+                    { failed = true; failMsg = "fixed-register constraint conflicts with live operand"; break; }
+                }
+            }
+            if (failed) break;
+
+            kind[k] = AK_FIXED; loc[k] = req; vid[k] = vv;
+            u32 vw = asmValWidth(v);
+            /* ConRegName substitutes at the value's width (gcc =q on
+             * u8 -> %al); plain "r" stays 64-bit */
+            sub[k] = regNameWidth((u8)req, cn.cls == AsmConClass::ConRegName ? vw : 64);
+            continue;
+        }
+
+        if (wantXmm)
+        {
+            if (vv >= 0 && c->vregs[(usize)vv].phys >= 0)
+            {
+                kind[k] = AK_XMM; loc[k] = c->vregs[(usize)vv].phys; vid[k] = vv;
+                /* xmm reg name: %xmmN */
+                u8[12] buf; u32 bi = 0;
+                str p = "%xmm";
+                for (usize ci = 0; ci < p.len; ci++) buf[bi++] = p.ptr[ci];
+                u32 px = (u32)loc[k];
+                if (px >= 10) { buf[bi++] = (u8)('0' + px / 10); }
+                buf[bi++] = (u8)('0' + px % 10); buf[bi] = 0;
+                sub[k] = str::fromParts((const u8*)buf, (usize)bi);
+            }
+            else if (vv >= 0 && !xmm15Used)
+            {
+                xmm15Used = true;
+                kind[k] = AK_XSCRATCH; loc[k] = regs::XMM15; vid[k] = vv;
+                sub[k] = "%xmm15";
+            }
+            else
+            {
+                failed = true; failMsg = "too many spilled xmm operands";
+            }
+            continue;
+        }
+
+        /* plain "r" / "q" on a gpr value */
+        if (vv >= 0 && c->vregs[(usize)vv].klass == 1)
+        {
+            failed = true; failMsg = "integer constraint on xmm operand";
+            continue;
+        }
+        if (vv >= 0 && c->vregs[(usize)vv].phys >= 0)
+        {
+            kind[k] = AK_VREG; loc[k] = c->vregs[(usize)vv].phys; vid[k] = vv;
+            sub[k] = regName((u8)loc[k]);
+        }
+        else if (vv >= 0)
+        {
+            u8 r = asmTakeGpr(c, &gpool[0], &ngpool, &failed, &failMsg, &usedG[0]);
+            if (failed) break;
+            kind[k] = AK_SCRATCH; loc[k] = (i32)r; vid[k] = vv;
+            sub[k] = regName(r);
+        }
+        else
+        {
+            /* output-only operand with no value: pick a scratch reg;
+             * the result capture below moves it to the inst result */
+            u8 r = asmTakeGpr(c, &gpool[0], &ngpool, &failed, &failMsg, &usedG[0]);
+            if (failed) break;
+            kind[k] = AK_SCRATCH; loc[k] = (i32)r; vid[k] = -1;
+            sub[k] = regName(r);
+        }
+    }
+
+    if (failed)
+    {
+        asmFail(c, failMsg.len > 0 ? failMsg : "operand setup failed");
+        return;
+    }
+
+    /* ---- pass 2: tied operands share their target's location -------- */
+    for (u32 k = 0; k < nops; k++)
+    {
+        if (cc[k].cls != AsmConClass::ConTied) continue;
+        u32 t = cc[k].tieIdx;
+        u32 guard = 0;
+        while (t < nops && cc[t].cls == AsmConClass::ConTied && guard < 24)
+        { t = cc[t].tieIdx; guard++; }
+        if (t >= nops || guard >= 24)
+        { asmFail(c, "tied constraint cycle"); return; }
+        kind[k] = AK_NONE; vid[k] = -1;
+        sub[k] = sub[t];
+        /* if the target lives in a register and this operand has its
+         * own value, load it into the shared register (pass 3) */
+        if ((kind[t] == AK_VREG || kind[t] == AK_FIXED || kind[t] == AK_SCRATCH || kind[t] == AK_PTRVAL) &&
+            t < nops)
+        {
+            IrValue* v = inst->ops[k];
+            if (v != null && v->kind == IrValueKind::ConstInt)
+            {
+                kind[k] = AK_FIXED; loc[k] = loc[t]; vid[k] = -1;
+            }
+            else if (v != null && isVRegOperand(v))
+            {
+                i32 vv = vmapFind(&c->vmap, v);
+                if (vv >= 0 && c->vregs[(usize)vv].klass != 1)
+                {
+                    kind[k] = AK_FIXED; loc[k] = loc[t]; vid[k] = vv;
+                    /* mark as tied-load: reuse AK_FIXED but flag via
+                     * isInOut? no — handled by a separate marker below */
+                }
+            }
+        }
+    }
+
+    /* ---- pass 3: pre-asm moves -------------------------------------- */
+    /* push callee-saved scratch regs first so operand loads can use
+     * them without corrupting the caller's values */
+    for (u32 i = 0; i < ngpool; i++)
+    {
+        u8 r = gpool[i];
+        if (regs::regIsCalleeSaved(r))
+        {
+            c->emit("\tpushq "); c->emit(regName(r)); c->emitLine("");
+        }
+    }
+
+    for (u32 k = 0; k < nops; k++)
+    {
+        IrValue* v = inst->ops[k];
+        switch (kind[k])
+        {
+            AK_SCRATCH => {
+                if (v != null)
+                    loadToReg(c, v, (u8)loc[k], 64);
+            },
+            AK_XSCRATCH => {
+                if (v != null && !isOut[k])
+                    loadToXmm(c, v, regs::XMM15, 64);
+            },
+            AK_FIXED => {
+                if (v != null)
+                {
+                    i32 ph = vid[k] >= 0 ? c->vregs[(usize)vid[k]].phys : -1;
+                    if (ph >= 0 && ph != loc[k])
+                        emitOpReg(c, "mov", 64, (u8)ph, (u8)loc[k]);
+                    else if (ph < 0 || vid[k] < 0)
+                        loadToReg(c, v, (u8)loc[k], 64);
+                }
+            },
+            AK_PTRVAL => {
+                /* pin the pointer, then "+" preloads the pointee */
+                if (v != null && (vid[k] < 0 || c->vregs[(usize)vid[k]].phys != loc2[k]))
+                    loadToReg(c, v, (u8)loc2[k], 64);
+                if (isInOut[k])
+                {
+                    u32 pw = asmPtrPointeeBytes(v);
+                    emitMovMemToReg(c, (u8)loc2[k], pw, (u8)loc[k]);
+                }
+            },
+            AK_MEMREG => {
+                /* pointer not already in loc: load the address (vregs,
+                 * globals, consts all handled by loadToReg) */
+                if (v != null && (vid[k] < 0 || c->vregs[(usize)vid[k]].phys != loc[k]))
+                    loadToReg(c, v, (u8)loc[k], 64);
+            },
+            AK_MEM => {
+                /* input side: make sure the spill slot holds the value.
+                 * For phys-home vregs store it; spilled vregs already
+                 * live there. */
+                if (vid[k] >= 0 && c->vregs[(usize)vid[k]].phys >= 0 &&
+                    c->vregs[(usize)vid[k]].klass != 1)
+                {
+                    u8 ph = (u8)c->vregs[(usize)vid[k]].phys;
+                    i32 off = spillOff(c, c->vregs[(usize)vid[k]].slot);
+                    c->emit("\tmovq "); c->emit(regName(ph)); c->emit(", -");
+                    c->emitI64((i64)(off < 0 ? -off : off)); c->emit("(%rbp)\n");
+                }
+            },
+            else => {}
+        }
+    }
+
+    /* ---- pass 4: template -------------------------------------------- */
+    {
+        str ts = inst->asmString;
+        c->emit("\t");
+        usize i = 0;
+        while (i < ts.len)
+        {
+            u8 ch = ts.ptr[i];
+            if (ch == '%' && i + 1 < ts.len)
+            {
+                u8 nx = ts.ptr[i + 1];
+                if (nx == '%') { c->out.pushChar('%'); i += 2; continue; }
+                if (nx >= '0' && nx <= '9')
+                {
+                    u32 d = (u32)(nx - '0');
+                    if (d < 24 && sub[d].len > 0)
+                        c->out.appendView(sub[d]);
+                    i += 2;
+                    continue;
+                }
+                c->out.pushChar('%'); i++; continue;
+            }
+            if (ch == '\n')
+            {
+                c->out.pushChar('\n'); c->emit("\t"); i++; continue;
+            }
+            c->out.pushChar(ch); i++;
+        }
+        c->out.pushChar('\n');
+    }
+
+    /* ---- pass 5: write-backs ------------------------------------------ */
+    i32 resPhys = -1; bool resXmm = false;
+    for (u32 k = 0; k < nops; k++)
+    {
+        if (!isOut[k]) continue;
+        IrValue* v = inst->ops[k];
+        i32 vv = vid[k];
+        switch (kind[k])
+        {
+            AK_VREG => {
+                /* asm wrote the operand's own phys home — nothing to do.
+                 * (only reachable for "+r" where home == loc) */
+            },
+            AK_SCRATCH => {
+                if (vv >= 0)
+                    storeToVReg(c, (u32)vv, (u8)loc[k], 64);
+                else if (resPhys < 0) { resPhys = loc[k]; }
+            },
+            AK_XSCRATCH => {
+                if (vv >= 0) storeFromXmm(c, (u32)vv, regs::XMM15, 64);
+            },
+            AK_FIXED => {
+                if (vv >= 0)
+                {
+                    i32 ph = c->vregs[(usize)vv].phys;
+                    if (ph >= 0 && ph != loc[k])
+                        emitOpReg(c, "mov", 64, (u8)loc[k], (u8)ph);
+                    else if (ph < 0)
+                    {
+                        c->emit("\tmovq "); c->emit(regName((u8)loc[k])); c->emit(", -");
+                        i32 off = spillOff(c, c->vregs[(usize)vv].slot);
+                        c->emitI64((i64)(off < 0 ? -off : off)); c->emit("(%rbp)\n");
+                    }
+                }
+                else if (resPhys < 0) { resPhys = loc[k]; }
+            },
+            AK_MEM => {
+                /* asm wrote the spill slot; reload into phys home if any */
+                if (vv >= 0 && c->vregs[(usize)vv].phys >= 0 &&
+                    c->vregs[(usize)vv].klass != 1)
+                {
+                    u8 ph = (u8)c->vregs[(usize)vv].phys;
+                    i32 off = spillOff(c, c->vregs[(usize)vv].slot);
+                    c->emit("\tmovq -"); c->emitI64((i64)(off < 0 ? -off : off));
+                    c->emit("(%rbp), "); c->emit(regName(ph)); c->emitLine("");
+                }
+            },
+            AK_MEMREG => {
+                /* "m" through a pointer: the pointer value itself is
+                 * unchanged — the asm wrote through it. For "+m" the
+                 * pointee is already in memory; nothing to write back
+                 * to the vreg. */
+            },
+            AK_PTRVAL => {
+                /* store the value register back through the pinned
+                 * pointer, at the pointee's width */
+                if (v != null)
+                {
+                    u32 pw = asmPtrPointeeBytes(v);
+                    emitMovRegToMem(c, (u8)loc[k], pw, (u8)loc2[k]);
+                }
+            },
+            AK_XMM => {
+                /* xmm home written in place */
+            },
+            else => {}
+        }
+        /* result candidate: first register output, non-pointer */
+        if (isOut[k] && !isInOut[k] && resPhys < 0 && !resXmm &&
+            v != null && !(v->type != null && v->type->kind == IrTypeKind::Ptr) &&
+            (kind[k] == AK_SCRATCH || kind[k] == AK_FIXED || kind[k] == AK_VREG))
+        {
+            if (kind[k] == AK_VREG) resPhys = loc[k];
+            else resPhys = loc[k];
+        }
+    }
+
+    /* non-void result: capture the first output register into the
+     * inst's result vreg (fast backend convention: first "=r" wins,
+     * else rax) */
+    if (inst->base.type != null && inst->base.type->kind != IrTypeKind::Void)
+    {
+        u32 dvid = c->vregFor(&inst->base);
+        if (resPhys >= 0)
+        {
+            VReg* dr = &c->vregs[(usize)dvid];
+            if (dr->phys >= 0 && dr->klass != 1)
+            {
+                if ((i32)dr->phys != resPhys)
+                    emitOpReg(c, "mov", 64, (u8)resPhys, (u8)dr->phys);
+            }
+            else if (dr->klass == 1)
+            {
+                /* gpr result into xmm vreg: movq */
+                c->emit("\tmovq "); c->emit(regName((u8)resPhys)); c->emit(", ");
+                emitXmmReg(c, (u8)dr->phys >= 0 ? (u8)dr->phys : regs::XMM15);
+                c->emitLine("");
+                if (dr->phys < 0) storeFromXmm(c, dvid, regs::XMM15, 64);
+            }
+            else storeToVReg(c, dvid, (u8)resPhys, 64);
+        }
+        else if (resXmm)
+        {
+            /* xmm result path not yet wired — fall through to rax */
+        }
+        else
+        {
+            /* no explicit output: SysV returns in rax/xmm0 */
+            VReg* dr = &c->vregs[(usize)dvid];
+            if (dr->klass == 1)
+                storeFromXmm(c, dvid, 0, 64);
+            else if (dr->phys >= 0)
+            {
+                if (dr->phys != 0) emitOpReg(c, "mov", 64, 0, (u8)dr->phys);
+            }
+            else storeToVReg(c, dvid, 0, 64);
+        }
+    }
+
+    /* restore pushed callee-saved scratch regs */
+    for (u32 i = ngpool; i > 0; i--)
+    {
+        u8 r = gpool[i - 1];
+        if (regs::regIsCalleeSaved(r))
+        {
+            c->emit("\tpopq "); c->emit(regName(r)); c->emitLine("");
+        }
+    }
+}
+
+/* pointee width in bits for a ptr-typed asm operand */
+u32 asmPtrPointeeWidth(IrValue* v)
+{
+    if (v != null && v->type != null && v->type->kind == IrTypeKind::Ptr &&
+        v->type->elem != null)
+    {
+        u32 w = v->type->elem->width;
+        if (w > 0) return w;
+    }
+    return 64;
+}
+
+/* pointee size in bytes (for load/store width selection) */
+u32 asmPtrPointeeBytes(IrValue* v)
+{
+    u32 w = asmPtrPointeeWidth(v);
+    u32 b = (w + 7) / 8;
+    return b == 0 ? 8 : b;
+}
+
+/* mov (base), dst — width-correct (b/w/l/q + reg names) */
+void emitMovMemToReg(EmitCtx* c, u8 base, u32 bytes, u8 dst)
+{
+    u32 bits = bytes * 8;
+    c->emit("\tmov"); c->emit(intSfx(bits)); c->emit(" (");
+    c->emit(regName(base)); c->emit("), ");
+    if (bits <= 8) emitByteReg(c, dst);
+    else if (bits <= 16) emitWordReg(c, dst);
+    else c->emit(regForWidth(dst, bits <= 32 ? 32 : 64));
+    c->emitLine("");
+}
+
+/* mov src, (base) — width-correct */
+void emitMovRegToMem(EmitCtx* c, u8 src, u32 bytes, u8 base)
+{
+    u32 bits = bytes * 8;
+    c->emit("\tmov"); c->emit(intSfx(bits)); c->emit(" ");
+    if (bits <= 8) emitByteReg(c, src);
+    else if (bits <= 16) emitWordReg(c, src);
+    else c->emit(regForWidth(src, bits <= 32 ? 32 : 64));
+    c->emit(", ("); c->emit(regName(base)); c->emitLine(")");
+}
+
+/* pick a scratch gpr: R10 first (never allocatable, never used by
+ * emitOpImm), then pushed callee-saved regs. Sets failed/failMsg. */
+u8 asmTakeGpr(EmitCtx* c, u8* gpool, u32* ngpool, bool* failed, str* failMsg, bool* usedG)
+{
+    /* R10 if unused */
+    bool used = usedG[regs::SCRATCH_A];
+    for (u32 i = 0; i < *ngpool; i++) if (gpool[i] == regs::SCRATCH_A) used = true;
+    if (!used) { gpool[*ngpool] = regs::SCRATCH_A; (*ngpool)++; usedG[regs::SCRATCH_A] = true; return regs::SCRATCH_A; }
+    /* then callee-saved pool (pushed around the asm) */
+    u8[5] cs = { regs::RBX, regs::R12, regs::R13, regs::R14, regs::R15 };
+    for (u32 i = 0; i < 5; i++)
+    {
+        bool u = usedG[cs[i]];
+        for (u32 j = 0; j < *ngpool; j++) if (gpool[j] == cs[i]) u = true;
+        if (!u) { gpool[*ngpool] = cs[i]; (*ngpool)++; usedG[cs[i]] = true; return cs[i]; }
+    }
+    *failed = true;
+    *failMsg = "too many register operands for inline asm";
+    return regs::SCRATCH_A;
+}
