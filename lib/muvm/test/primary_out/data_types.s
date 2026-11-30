@@ -38,7 +38,7 @@ main:                                   # @main
 # %bb.0:
 .LBB38_39:
 	movq	$77, u(%rip)
-	movq	u(%rip), %rax
+	movsd	u(%rip), %xmm0
 	movq	$9094988921128908188, %r10
 	movq	%r10, %xmm15
 	ucomisd	%xmm15, %xmm0
