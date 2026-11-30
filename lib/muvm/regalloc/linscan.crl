@@ -1,0 +1,267 @@
+/* linear-scan register assignment for very large functions.
+ *
+ * graph.crl's coloring needs an n x n/64 interference bitset and
+ * scans every neighbor per node — quadratic memory and
+ * O(n*degree) time, which dominates compile time once a function
+ * has tens of thousands of vregs. This path instead works on live
+ * intervals only: O(n) counting sort + O(n*live) scan, tiny memory.
+ *
+ * Correctness note: interval overlap is NECESSARY for interference
+ * but not sufficient — holes inside an interval (dead gaps the flat
+ * range covers) only cost extra spills, never wrong code. The
+ * caller must supply intervals that cover every point where a
+ * vreg is live (see computeLiveIntervals). */
+import muvm::regalloc::graph { ctz64 };
+import std::mman { alloc, dealloc };
+
+/* vregs above this count take the linear-scan path */
+pub const u32 LINEAR_SCAN_MIN = 4096;
+
+/* live intervals [istart,iend] per vreg, covering every program
+ * point where the value can be live:
+ *  - base range from first def (0 for args) to last use
+ *  - extended over every block where the vreg is in liveIn/liveOut —
+ *    this keeps loop back-edges and phi-edge uses correct, where a
+ *    flat def/use pair would leave holes */
+pub void computeLiveIntervals(u32 n, u32 nb, u32 words, const u32* defPos,
+                              const u32* lastUse, const u64* liveIn, const u64* liveOut,
+                              const u32* bstart, const u32* bend, u32* istart, u32* iend)
+{
+    for (u32 v = 0; v < n; v++) {
+        u32 s = defPos[v] == 0xFFFFFFFFu ? 0 : defPos[v];
+        u32 e = lastUse[v] == 0xFFFFFFFFu
+            ? (defPos[v] == 0xFFFFFFFFu ? s : defPos[v])
+            : lastUse[v];
+        if (e < s) e = s;
+        istart[v] = s;
+        iend[v] = e;
+    }
+    for (u32 b = 0; b < nb; b++)
+    {
+        usize bw = (usize)b * (usize)words;
+        u32 bs = bstart[b];
+        u32 be = bend[b];
+        for (u32 w = 0; w < words; w++)
+        {
+            u64 bits = liveIn[bw + (usize)w];
+            while (bits != 0)
+            {
+                u32 bit = ctz64(bits);
+                bits &= bits - 1;
+                u32 v = (w << 6) + bit;
+                if (v < n && bs < istart[v]) istart[v] = bs;
+            }
+            u64 ob = liveOut[bw + (usize)w];
+            while (ob != 0)
+            {
+                u32 bit = ctz64(ob);
+                ob &= ob - 1;
+                u32 v = (w << 6) + bit;
+                if (v < n && be > iend[v]) iend[v] = be;
+            }
+        }
+    }
+}
+
+/* linear-scan assignment. Each klass class gets its own scan over
+ * that class's intervals (the classes partition the vregs, so the
+ * per-class interval graphs are independent). No adjacency is
+ * built: conflicts are decided by interval overlap alone.
+ * klass 2 (forced spill) gets a slot immediately.
+ *
+ * pass -> klass mapping: 0 -> klass 0 (caller-saved gpr pool),
+ * 1 -> klass 1 (xmm pool), 2 -> klass 3 (callee-saved gpr pool). */
+pub void linearScanAssign(u32 n, u32 npos, const u32* istart, const u32* iend,
+                          const u8* klass, const u32* szs, const i32* prefer,
+                          const u8* orderGpr, u32 nkGpr,  const u8* orderXmm,
+                          u32 nkXmm, const u8* orderCS, u32 nkCS,
+                          i32* physOut, i32* slotOut)
+{
+    for (u32 v = 0; v < n; v++) { physOut[v] = -1; slotOut[v] = -1; }
+    u32 slot = 0;
+    /* forced spills first so slot indices stay dense */
+    for (u32 v = 0; v < n; v++) {
+        if (klass[v] == 2)
+        {
+            slotOut[v] = (i32)slot;
+            slot += (szs[v] + 7) / 8;
+        }
+    }
+
+    u32* cnt = alloc<u32>((usize)npos + 1);
+    u32* members = alloc<u32>((usize)(n > 0 ? n : 1));
+    u32* actV = alloc<u32>((usize)(n > 0 ? n : 1));
+    i16* p2o = alloc<i16>(64);
+
+    for (u32 pass = 0; pass < 3; pass++)
+    {
+        u8 klassWant = pass == 2 ? (u8)3 : (u8)pass;
+        const u8* ord = pass == 0 ? orderGpr : (pass == 1 ? orderXmm : orderCS);
+        u32 nk = pass == 0 ? nkGpr : (pass == 1 ? nkXmm : nkCS);
+        if (nk == 0 || nk > 32) continue;
+
+        /* collect members, counting-sort by istart (positions are
+         * dense: 0..npos) */
+        for (u32 i = 0; i <= npos; i++) cnt[i] = 0;
+        u32 nm = 0;
+        for (u32 v = 0; v < n; v++)
+            if (klass[v] == klassWant)
+            { cnt[istart[v]]++; nm++; }
+        if (nm == 0) continue;
+        u32 sum = 0;
+        for (u32 i = 0; i <= npos; i++) { u32 c = cnt[i]; cnt[i] = sum; sum += c; }
+        for (u32 v = 0; v < n; v++)
+            if (klass[v] == klassWant)
+                members[cnt[istart[v]]++] = v;
+
+        /* phys encoding -> order bit index for this pool */
+        for (u32 i = 0; i < 64; i++) p2o[i] = -1;
+        for (u32 i = 0; i < nk; i++) p2o[(usize)ord[i]] = (i16)i;
+        u32 usedMask = 0;
+        u32 nact = 0;
+
+        for (u32 mi = 0; mi < nm; mi++)
+        {
+            u32 v = members[mi];
+            u32 s = istart[v];
+            u32 e = iend[v];
+            /* expire intervals ending strictly before s (touching
+             * endpoints still conflict — closed intervals) */
+            while (nact > 0 && iend[actV[0]] < s)
+            {
+                u32 av = actV[0];
+                i16 pb = p2o[(usize)physOut[av]];
+                if (pb >= 0) usedMask &= ~(1u << (u32)pb);
+                for (u32 j = 1; j < nact; j++) actV[j-1] = actV[j];
+                nact--;
+            }
+            /* pick: prefer-source's phys when free, else lowest free */
+            i32 pick = -1;
+            i32 pv = prefer[v];
+            if (pv >= 0 && (u32)pv < n && physOut[pv] >= 0)
+            {
+                i16 pb = p2o[(usize)physOut[pv]];
+                if (pb >= 0 && ((usedMask >> (u32)pb) & 1u) == 0)
+                    pick = (i32)pb;
+            }
+            if (pick < 0)
+                for (u32 b = 0; b < nk; b++)
+                    if (((usedMask >> b) & 1u) == 0) { pick = (i32)b; break; }
+
+            if (pick < 0 && nact > 0 &&
+                iend[actV[nact - 1]] > e)
+            {
+                /* spill-furthest: revoke the latest-ending active
+                 * interval's reg — it gets a slot for its whole
+                 * range (whole-range assignment model) */
+                u32 av = actV[nact - 1];
+                nact--;
+                i16 ab = p2o[(usize)physOut[av]];
+                physOut[av] = -1;
+                slotOut[av] = (i32)slot;
+                slot += (szs[av] + 7) / 8;
+                if (ab >= 0) { usedMask &= ~(1u << (u32)ab); pick = (i32)ab; }
+            }
+            if (pick >= 0)
+            {
+                physOut[v] = (i32)ord[(u32)pick];
+                usedMask |= (1u << (u32)pick);
+                /* insert into actV sorted by iend (asc) */
+                u32 ip = nact;
+                while (ip > 0 && iend[actV[ip - 1]] > e)
+                { actV[ip] = actV[ip - 1]; ip--; }
+                actV[ip] = v;
+                nact++;
+            }
+            else
+            {
+                slotOut[v] = (i32)slot;
+                slot += (szs[v] + 7) / 8;
+            }
+        }
+    }
+    dealloc<i16>(p2o);
+    dealloc<u32>(actV);
+    dealloc<u32>(members);
+    dealloc<u32>(cnt);
+}
+
+/* ---- occupied-interval index for the arg/ret coalescing check ----
+ *
+ * On the linear-scan path there is no adjacency bitset, so "does
+ * any vreg homed in phys tgt overlap [vs,ve]" is answered from
+ * per-phys interval lists instead. Intervals on one phys are
+ * disjoint and sorted by start (hence by end), so at most one can
+ * overlap a query range — binary search finds it.
+ *
+ * linscanPhysIndexBuild fills:
+ *   flat     — 2*M u32 elements (start,end pairs) grouped by
+ *              target order
+ *   offsets  — ntargets+1 entry PAIR offsets into flat
+ * Caller provides scratch: cnt (npos+1). flat needs 2*n u32. */
+pub void linscanPhysIndexBuild(u32 n, u32 npos,
+    const i32* physOut, const u32* istart, const u32* iend,
+    const i32* targets, u32 ntargets,
+    u32* cnt, u32* flat, u32* offsets)
+{
+    u32 nt = ntargets < 16 ? ntargets : 16;
+    i16* tidx = alloc<i16>(64);
+    for (u32 i = 0; i < 64; i++) tidx[i] = -1;
+    for (u32 t = 0; t < nt; t++)
+        if (targets[t] >= 0 && targets[t] < 64)
+            tidx[(usize)targets[t]] = (i16)t;
+
+    /* count members per target; offsets in PAIR units */
+    u32[16] tc;
+    for (u32 t = 0; t < nt; t++) tc[t] = 0;
+    for (u32 u = 0; u < n; u++)
+        if (physOut[u] >= 0 && physOut[u] < 64)
+        {
+            i16 t = tidx[(usize)physOut[u]];
+            if (t >= 0) tc[(u32)t]++;
+        }
+    offsets[0] = 0;
+    for (u32 t = 0; t < nt; t++)
+        offsets[t + 1] = offsets[t] + tc[t];
+
+    /* per target: counting-sort member vregs by istart, emit pairs */
+    for (u32 t = 0; t < nt; t++)
+    {
+        for (u32 i = 0; i <= npos; i++) cnt[i] = 0;
+        for (u32 u = 0; u < n; u++)
+            if (physOut[u] >= 0 && physOut[u] < 64 &&
+                tidx[(usize)physOut[u]] == (i16)t)
+                cnt[istart[u]]++;
+        u32 sum = 0;
+        for (u32 i = 0; i <= npos; i++) { u32 c = cnt[i]; cnt[i] = sum; sum += c; }
+        u32 base = offsets[t] * 2;
+        for (u32 u = 0; u < n; u++)
+            if (physOut[u] >= 0 && physOut[u] < 64 &&
+                tidx[(usize)physOut[u]] == (i16)t)
+            {
+                u32 p = cnt[istart[u]]++;
+                flat[base + p * 2] = istart[u];
+                flat[base + p * 2 + 1] = iend[u];
+            }
+    }
+    dealloc<i16>(tidx);
+}
+
+/* is phys `tgt` (target index ti into the index) free for the
+ * interval [vs,ve]? flat/offsets from linscanPhysIndexBuild. */
+pub bool linscanPhysFree(const u32* flat, const u32* offsets,
+    u32 ti, u32 vs, u32 ve)
+{
+    u32 lo = offsets[ti];
+    u32 hi = offsets[ti + 1];
+    /* binary search: rightmost pair with start <= ve */
+    u32 a = lo;
+    u32 b = hi;
+    while (a < b)
+    {
+        u32 mid = a + (b - a) / 2;
+        if (flat[mid * 2] <= ve) a = mid + 1; else b = mid;
+    }
+    if (a == lo) return true;
+    return flat[(a - 1) * 2 + 1] < vs;
+}
