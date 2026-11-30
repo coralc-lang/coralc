@@ -30,10 +30,14 @@ pub const u32 OBJECT_UNKNOWN = 0;
 // decomposeAddr sentinel: object id resolved but byte offset not provable
 pub const i64 OFFSET_UNKNOWN = 0x7FFFFFFFFFFFFFFF;
 const u32 OBJECT_MAX = 256;
-// Walk marker: a value whose object is being computed right now. Re-entering
-// it means the def graph has a cycle (phi -> phi), which cuts to UNKNOWN
-// instead of recursing forever.
-const u32 OBJECT_INPROGRESS = 0xFFFFFFFE;
+// valState entries: 0 = not yet walked, 1 = walk in progress (cycle cut),
+// 2 = result final (valToObject holds it, possibly OBJECT_UNKNOWN).
+// UNKNOWN results MUST be cached: without the done bit every query
+// through a Load/Call/unknown address re-walked the whole def chain —
+// the dominant cost of the pass on large functions.
+const u8 VAL_UNVISITED = 0;
+const u8 VAL_INPROGRESS = 1;
+const u8 VAL_DONE = 2;
 
 pub enum AliasResult
 {
@@ -60,9 +64,23 @@ pub struct AliasAnalysis
     u32 capObjects;
     IrFunc* curFunc;   // set by analyze() — arg-pair noalias queries need it
 
-    // Mapping — SSA value id -> object id (or OBJECT_UNKNOWN)
+    // Mapping — dense slot -> object id (or OBJECT_UNKNOWN). Slots are
+    // assigned per analyze() through a local id->slot hash, so the
+    // arrays stay sized to this function's value count instead of the
+    // module-wide value id space (which made every analyze fill an
+    // id-sized array — the dominant cost of this pass).
     u32* valToObject;
     u32 valToObjectCap;
+    // Parallel walk state: distinguishes "not computed" from
+    // "computed OBJECT_UNKNOWN" — see VAL_* constants.
+    u8* valState;
+    u32 nslots;        // dense slots assigned by the current analyze
+    // Local open-addressing id->slot map (key = value id, 0 = empty;
+    // ids start at 1). Per-instance — no shared state across analyzes.
+    u32* mapKeys;
+    u32* mapVals;
+    u32 mapLen;
+    u32 mapCap;
 
     AliasAnalysis new(IrContext* ctx)
     {
@@ -74,6 +92,12 @@ pub struct AliasAnalysis
             .curFunc = null,
             .valToObject = null,
             .valToObjectCap = 0,
+            .valState = null,
+            .nslots = 0,
+            .mapKeys = null,
+            .mapVals = null,
+            .mapLen = 0,
+            .mapCap = 0,
             .valSetBits = null,
             .valSetState = null,
             .valSetCap = 0
@@ -84,6 +108,9 @@ pub struct AliasAnalysis
     {
         if (self.objects != null) dealloc<MemoryObject>(self.objects);
         if (self.valToObject != null) dealloc<u32>(self.valToObject);
+        if (self.valState != null) dealloc<u8>(self.valState);
+        if (self.mapKeys != null) dealloc<u32>(self.mapKeys);
+        if (self.mapVals != null) dealloc<u32>(self.mapVals);
         if (self.valSetBits != null) dealloc<u64>(self.valSetBits);
         if (self.valSetState != null) dealloc<u8>(self.valSetState);
     }
@@ -110,28 +137,128 @@ pub struct AliasAnalysis
         u32 newCap = self.valToObjectCap ? self.valToObjectCap * 2 : 256;
         while (newCap <= needed) newCap *= 2;
         u32* newArr = alloc<u32>((usize)newCap);
+        u8* newSt = alloc<u8>((usize)newCap);
         for (u32 i = 0; i < self.valToObjectCap; i++)
+        {
             newArr[i] = self.valToObject[i];
+            newSt[i] = self.valState[i];
+        }
         for (u32 i = self.valToObjectCap; i < newCap; i++)
+        {
             newArr[i] = OBJECT_UNKNOWN;
+            newSt[i] = VAL_UNVISITED;
+        }
         if (self.valToObject != null) dealloc<u32>(self.valToObject);
+        if (self.valState != null) dealloc<u8>(self.valState);
         self.valToObject = newArr;
+        self.valState = newSt;
         self.valToObjectCap = newCap;
+    }
+
+    // --- dense id->slot map -------------------------------------------
+    // ids are module-global and sparse; per-value arrays indexed by id
+    // cost O(id-space) to fill per function. The hash maps each touched
+    // id to a dense slot instead — O(values-in-function) memory and time.
+
+    u32 mapFind(u32 id)
+    {
+        if (self.mapCap == 0) return 0xFFFFFFFF;
+        u32 mask = self.mapCap - 1;
+        u32 h = (id * 2654435761u) & mask;
+        while (true)
+        {
+            u32 k = self.mapKeys[h];
+            if (k == 0) return 0xFFFFFFFF;
+            if (k == id) return self.mapVals[h];
+            h = (h + 1) & mask;
+        }
+    }
+
+    void mapGrow()
+    {
+        u32 nc = self.mapCap ? self.mapCap * 2 : 256;
+        u32* nk = alloc<u32>((usize)nc);
+        u32* nv = alloc<u32>((usize)nc);
+        if (nk == null || nv == null) return; // keep old map; inserts degrade
+        for (u32 i = 0; i < nc; i++) { nk[i] = 0; nv[i] = 0; }
+        if (self.mapKeys != null)
+        {
+            u32 mask = nc - 1;
+            for (u32 i = 0; i < self.mapCap; i++)
+            {
+                u32 k = self.mapKeys[i];
+                if (k == 0) continue;
+                u32 h = (k * 2654435761u) & mask;
+                while (nk[h] != 0) h = (h + 1) & mask;
+                nk[h] = k;
+                nv[h] = self.mapVals[i];
+            }
+            dealloc<u32>(self.mapKeys);
+            dealloc<u32>(self.mapVals);
+        }
+        self.mapKeys = nk;
+        self.mapVals = nv;
+        self.mapCap = nc;
+    }
+
+    // Read-only slot lookup for query paths — never inserts.
+    u32 peekSlot(IrValue* v)
+    {
+        if (v == null) return 0xFFFFFFFF;
+        return self.mapFind(v->id);
+    }
+
+    // Assign (or fetch) the dense slot for `v`. New slots start
+    // UNKNOWN/unvisited/empty-set across all three dense arrays.
+    u32 slotFor(IrValue* v)
+    {
+        u32 id = v->id;
+        if (self.mapCap != 0 && (self.mapLen + 1) * 4 > self.mapCap * 3)
+            self.mapGrow();
+        if (self.mapCap == 0) self.mapGrow();
+        if (self.mapCap == 0) return 0xFFFFFFFF;
+        u32 mask = self.mapCap - 1;
+        u32 h = (id * 2654435761u) & mask;
+        while (true)
+        {
+            u32 k = self.mapKeys[h];
+            if (k == 0)
+            {
+                u32 slot = self.nslots++;
+                self.mapKeys[h] = id;
+                self.mapVals[h] = slot;
+                self.mapLen++;
+                self.ensureValToObject(slot + 1);
+                self.ensureValSets(slot + 1);
+                if (slot >= self.valToObjectCap || slot >= self.valSetCap)
+                {
+                    eprintln("AA-BAD slot={} vtoCap={} vsCap={} nslots={}", (u64)slot, (u64)self.valToObjectCap, (u64)self.valSetCap, (u64)self.nslots);
+                }
+                self.valToObject[slot] = OBJECT_UNKNOWN;
+                self.valState[slot] = VAL_UNVISITED;
+                self.valSetState[slot] = 0;
+                return slot;
+            }
+            if (k == id) return self.mapVals[h];
+            h = (h + 1) & mask;
+        }
     }
 
     u32 getObjectForValue(IrValue* val)
     {
         if (val == null) return OBJECT_UNKNOWN;
-        u32 id = val->id;
-        if (id >= self.valToObjectCap) return OBJECT_UNKNOWN;
-        return self.valToObject[id];
+        u32 slot = self.peekSlot(val);
+        if (slot == 0xFFFFFFFF || slot >= self.valToObjectCap) return OBJECT_UNKNOWN;
+        return self.valToObject[slot];
     }
 
     void setObjectForValue(IrValue* val, u32 objId)
     {
         if (val == null) return;
-        self.ensureValToObject(val->id + 1);
-        self.valToObject[val->id] = objId;
+        u32 slot = self.slotFor(val);
+        if (slot == 0xFFFFFFFF) return;
+        self.valToObject[slot] = objId;
+        self.valState[slot] = VAL_DONE;
     }
 
     u32 createObject(IrValue* baseValue, IrValue* baseAddr, bool isGlobal, u32 sizeBytes)
@@ -155,25 +282,39 @@ pub struct AliasAnalysis
 
     // Walk the address operand to find the base object.
     // Handles: alloca, global, GEP(base, ...), bitcast(x), phi(...)
+    // Memoizes every result — including OBJECT_UNKNOWN — via valState,
+    // so repeated queries through a Load/Call/unknown address don't
+    // re-walk the whole def chain.
     u32 walkAddr(IrValue* addr)
     {
         if (addr == null) return OBJECT_UNKNOWN;
+        u32 slot = self.slotFor(addr);
+        if (slot == 0xFFFFFFFF) return OBJECT_UNKNOWN;
+        u8 st = self.valState[slot];
+        if (st == VAL_DONE) return self.valToObject[slot];
+        if (st == VAL_INPROGRESS) return OBJECT_UNKNOWN;
+        return self.walkAddrCompute(slot, addr);
+    }
 
+    u32 walkAddrCompute(u32 slot, IrValue* addr)
+    {
         if (addr->kind == IrValueKind::Global)
         {
-            u32 cached = self.getObjectForValue(addr);
-            if (cached != OBJECT_UNKNOWN) return cached;
             u32 objId = self.createObject(addr, addr, true, 0);
-            self.setObjectForValue(addr, objId);
+            self.valToObject[slot] = objId;
+            self.valState[slot] = VAL_DONE;
             return objId;
         }
 
-        if (addr->kind != IrValueKind::Inst) return OBJECT_UNKNOWN;
+        if (addr->kind != IrValueKind::Inst) {
+            self.valToObject[slot] = OBJECT_UNKNOWN;
+            self.valState[slot] = VAL_DONE;
+            return OBJECT_UNKNOWN;
+        }
 
         IrInst* inst = (IrInst*)addr;
-        u32 cached = self.getObjectForValue(addr);
-        if (cached == OBJECT_INPROGRESS) return OBJECT_UNKNOWN; // cycle cut
-        if (cached != OBJECT_UNKNOWN) return cached;
+        self.valState[slot] = VAL_INPROGRESS;
+        u32 result = OBJECT_UNKNOWN;
 
         switch (inst->opcode)
         {
@@ -181,29 +322,20 @@ pub struct AliasAnalysis
                 u32 sz = 0;
                 if (inst->nops > 0 && inst->ops[0] != null && inst->ops[0]->kind == IrValueKind::ConstInt)
                     sz = (u32)inst->ops[0]->valData;
-                u32 objId = self.createObject(&inst->base, &inst->base, false, sz);
-                self.setObjectForValue(&inst->base, objId);
-                return objId;
+                result = self.createObject(&inst->base, &inst->base, false, sz);
             },
 
             IrOpcode::Gep => {
                 if (inst->nops > 0)
-                    return self.walkAddr(inst->ops[0]);
-                return OBJECT_UNKNOWN;
+                    result = self.walkAddr(inst->ops[0]);
             },
 
             IrOpcode::Bitcast => {
                 if (inst->nops > 0)
-                    return self.walkAddr(inst->ops[0]);
-                return OBJECT_UNKNOWN;
+                    result = self.walkAddr(inst->ops[0]);
             },
 
             IrOpcode::Phi => {
-                // Mark in-progress first: a phi cycle (self- or mutually
-                // referencing phis) cuts to UNKNOWN instead of recursing
-                // forever.
-                self.setObjectForValue(addr, OBJECT_INPROGRESS);
-                u32 result = OBJECT_UNKNOWN;
                 // Phi operands are interleaved value/block pairs, so step by 2
                 // and read only the value slot of each pair.
                 for (u32 j = 0; j + 1 < inst->nops; j += 2)
@@ -226,10 +358,6 @@ pub struct AliasAnalysis
                         break;
                     }
                 }
-                // always clear the in-progress marker (0 == UNKNOWN == not
-                // cached, so storing it is equivalent to removing it)
-                self.setObjectForValue(addr, result);
-                return result;
             },
 
             IrOpcode::Call => {
@@ -240,17 +368,16 @@ pub struct AliasAnalysis
                 if (cv != null && cv->kind == IrValueKind::Func &&
                     funcIsAllocFn((IrFunc*)cv))
                 {
-                    u32 objId = self.createObject(&inst->base, &inst->base, false, 0);
-                    self.setObjectForValue(&inst->base, objId);
-                    return objId;
+                    result = self.createObject(&inst->base, &inst->base, false, 0);
                 }
-                return OBJECT_UNKNOWN;
             },
 
-            IrOpcode::Load => { return OBJECT_UNKNOWN; },
-
-            else => { return OBJECT_UNKNOWN; }
+            else => { result = OBJECT_UNKNOWN; }
         }
+
+        self.valToObject[slot] = result;
+        self.valState[slot] = VAL_DONE;
+        return result;
     }
 
     // Main analysis entry point.
@@ -261,14 +388,12 @@ pub struct AliasAnalysis
     {
         self.curFunc = func;
         self.numObjects = 0;
-        // Reset the value->object map: entries from a previous analyze
-        // would otherwise leak into this run.
-        for (u32 i = 0; i < self.valToObjectCap; i++)
-            self.valToObject[i] = OBJECT_UNKNOWN;
-        // Points-to sets are per-analyze too: stale entries would answer
-        // queries about values that no longer exist or moved objects.
-        for (u32 i = 0; i < self.valSetCap; i++)
-            self.valSetState[i] = 0;
+        // Dense-slot state resets implicitly: slotFor() starts assigning
+        // from slot 0 again and re-initializes each touched slot, so
+        // entries from a previous analyze can't leak into this run.
+        // (valSet* arrays are reset lazily the same way — slotFor zeroes
+        // the set state for every fresh slot.)
+        self.nslots = 0;
 
         // Pass 1 — Create objects for all allocas
         for (u32 bi = 0; bi < func->nblocks; bi++)
@@ -566,19 +691,25 @@ pub struct AliasAnalysis
             IrInst* inst = (IrInst*)v;
             if (inst->opcode == IrOpcode::Phi)
             {
-                self.ensureValSets(v->id + 1);
-                if (self.valSetState[v->id] == 1)
+                u32 slot = self.slotFor(v);
+                if (slot == 0xFFFFFFFF) { self.setAllBits(bits); return; }
+                self.ensureValSets(slot + 1);
+                if (slot >= self.valSetCap)
+                {
+                    eprintln("AA-BADSET slot={} vsCap={} nslots={}", (u64)slot, (u64)self.valSetCap, (u64)self.nslots);
+                }
+                if (self.valSetState[slot] == 1)
                 {
                     // phi cycle: this arm adds nothing
                     for (u32 i = 0; i < 4; i++) bits[i] = 0;
                     return;
                 }
-                if (self.valSetState[v->id] == 2)
+                if (self.valSetState[slot] == 2)
                 {
-                    for (u32 i = 0; i < 4; i++) bits[i] = self.valSetBits[v->id * 4 + i];
+                    for (u32 i = 0; i < 4; i++) bits[i] = self.valSetBits[slot * 4 + i];
                     return;
                 }
-                self.valSetState[v->id] = 1;
+                self.valSetState[slot] = 1;
                 for (u32 i = 0; i < 4; i++) bits[i] = 0;
                 for (u32 j = 0; j + 1 < inst->nops; j += 2)
                 {
@@ -587,8 +718,8 @@ pub struct AliasAnalysis
                     for (u32 i = 0; i < 4; i++) bits[i] |= tmp[i];
                 }
                 for (u32 i = 0; i < 4; i++)
-                    self.valSetBits[v->id * 4 + i] = bits[i];
-                self.valSetState[v->id] = 2;
+                    self.valSetBits[slot * 4 + i] = bits[i];
+                self.valSetState[slot] = 2;
                 return;
             }
             if ((inst->opcode == IrOpcode::Gep ||

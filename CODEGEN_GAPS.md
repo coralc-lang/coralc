@@ -150,3 +150,43 @@ This document tracks constructs that are accepted by the parser/semantics but no
 - Conditional expressions cannot bind to references (correct behavior)
 - Function pointer syntax for references needs verification
 - Some complex generic reference cases may need additional testing
+
+## Safety traps silently dropped under libc startup (2026-11-30)
+
+**Issue**: `_trap` runs in deferred mode (`_trapCollect = 1`): violations are
+recorded into `_trapSlots` and the program continues; `core::error::__trapFlush`
+is supposed to print them after `main` returns. `__trapFlush` is only called by
+`_crtBoot` in `lib/startup/*/start.crl` — but `coralc file.crl` links the
+**system crt1.o** (`__libc_start_main`), never `_crtBoot`. Result: bounds/null
+safety checks fire, get recorded, and are silently dropped; the process exits
+with `main`'s raw return value.
+
+**Observed**: `i32[4] a; return a[10]` exits 129 with zero diagnostics under
+BOTH the C and muvm backends; `Foo* p = null; p->x` dies with a bare SIGSEGV
+(no `coral: fatal:` report — `_catchFatalSignals` is likewise only installed
+by hand in `coralc.crl`'s own `main`, not by `_crtBoot`).
+
+**Fix direction**: compile should link `startup::start` (`_start`/`_crtBoot`)
+by default — unless `--no-startfiles` — and link with coral's own assembler
+(`muvm::assembly::x86::x86_64::assembleText` + `emitElf`) and linker
+(`muvm::linker::x86::link::Linker`, which already supports DT_NEEDED/PLT/GOT
+against shared-object inputs like libc.so.6) instead of `gcc -x assembler` +
+`gcc -no-pie`. Note `_crtBoot::_bootExit` uses a raw exit(2) syscall, so
+stdio-buffered libc output (printf without flush) would be lost — `_bootExit`
+may need to call libc `exit()` when libc is linked, or startup needs both
+paths (freestanding syscall vs libc exit).
+
+## Self-host status (2026-11-30)
+
+- Primary backend (`BackendKind::Primary` for x86_64/linux) now builds the
+  whole compiler: `coral_primary.crlb --muvm` → `/tmp/coralc_primary` in
+  ~295s (was >19min unfinished before ctz64/SWAR regalloc fixes + linear-scan).
+- Generation-1 `coralc_primary` works: `--version`, compiles `.crl`, output
+  runs. Bisect result: **the fast-backend coralc-muvm sema miscompile
+  (`symbol not found in imported library` for `core::error_write`/
+  `error_backend` symbols) is fast-backend-specific**, not shared pipeline.
+- Generation-2 (primary-compiled compiler compiling itself) **builds
+  successfully but the resulting binary hangs at startup**: ~97% CPU spin in
+  `core::error::_trap` (82%) + `MiAlloc::init` (16%) before `main` — a
+  primary-backend miscompile that only manifests in second-generation code.
+  Open.
