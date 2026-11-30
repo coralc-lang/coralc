@@ -19,34 +19,32 @@ f:                                      # @f
 	leaq	-256(%rbp), %rdi
 	movups	(%rsi), %xmm0
 	movups	%xmm0, (%rdi)
-	leaq	-112(%rbp), %r8
-	movups	(%r8), %xmm0
-	leaq	-240(%rbp), %r8
-	movups	%xmm0, (%r8)
-	leaq	-96(%rbp), %r8
-	movups	(%r8), %xmm0
-	leaq	-224(%rbp), %r8
-	movups	%xmm0, (%r8)
-	leaq	-80(%rbp), %r8
-	movups	(%r8), %xmm0
-	leaq	-208(%rbp), %r8
-	movups	%xmm0, (%r8)
-	leaq	-64(%rbp), %r8
-	movups	(%r8), %xmm0
-	leaq	-192(%rbp), %r8
-	movups	%xmm0, (%r8)
-	leaq	-48(%rbp), %r8
-	movups	(%r8), %xmm0
-	leaq	-176(%rbp), %r8
-	movups	%xmm0, (%r8)
-	leaq	-32(%rbp), %r8
-	movups	(%r8), %xmm0
-	leaq	-160(%rbp), %r8
-	movups	%xmm0, (%r8)
-	leaq	-16(%rbp), %rsi
-	movq	(%rsi), %rsi
-	leaq	-144(%rbp), %rdi
-	movq	%rsi, (%rdi)
+	leaq	-112(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-240(%rbp), %r11
+	movups	%xmm0, (%r11)
+	leaq	-96(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-224(%rbp), %r11
+	movups	%xmm0, (%r11)
+	leaq	-80(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-208(%rbp), %r11
+	movups	%xmm0, (%r11)
+	leaq	-64(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-192(%rbp), %r11
+	movups	%xmm0, (%r11)
+	leaq	-48(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-176(%rbp), %r11
+	movups	%xmm0, (%r11)
+	leaq	-32(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-160(%rbp), %r11
+	movups	%xmm0, (%r11)
+	movq	-16(%rbp), %rsi
+	movq	%rsi, -144(%rbp)
 	xorl	%eax, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

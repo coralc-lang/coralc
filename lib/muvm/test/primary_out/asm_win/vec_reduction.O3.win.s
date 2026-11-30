@@ -18,44 +18,44 @@ f:                                      # @f
 	movq	%xmm0, %rax
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r14
-	leaq	-144(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-144(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rcx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r12
-	leaq	-128(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-128(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r13
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rdx
-	leaq	-112(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-112(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rbx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rsi
-	leaq	-96(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-96(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r8
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rdi
 	addq	%rax, %r14
 	addq	%rcx, %r14
-	leaq	-80(%rbp), %rax
-	movups	(%rax), %xmm0
+	leaq	-80(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rcx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rax
 	addq	%r12, %r14
 	addq	%r13, %r14
-	leaq	-64(%rbp), %r12
-	movups	(%r12), %xmm0
+	leaq	-64(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r13
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r12
 	addq	%rdx, %r14
 	addq	%rbx, %r14
-	leaq	-48(%rbp), %r9
-	movups	(%r9), %xmm0
+	leaq	-48(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rdx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r9

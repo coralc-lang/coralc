@@ -16,8 +16,8 @@ main:                                   # @main
 # %bb.0:
 .LBB1_2:
 	leaq	-16(%rbp), %rdi
-	movl	$42, (%rdi)
-	movq	(%rdi), %rdi
+	movl	$42, -16(%rbp)
+	movq	-16(%rbp), %rdi
 	shr	$32, %rdi
 	xorl	%eax, %eax
 	movq	%rbp, %rsp

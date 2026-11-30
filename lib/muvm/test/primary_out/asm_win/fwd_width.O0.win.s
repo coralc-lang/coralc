@@ -10,8 +10,8 @@ f:                                      # @f
 .LBB1_2:
 	leaq	-16(%rbp), %rdi
 	movq	$5, %rsi
-	movl	%esi, (%rdi)
-	movq	(%rdi), %rdi
+	movl	%esi, -16(%rbp)
+	movq	-16(%rbp), %rdi
 	movq	%rdi, %rax
 	movq	%rbp, %rsp
 	popq	%rbp

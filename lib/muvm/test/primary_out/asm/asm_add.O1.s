@@ -18,14 +18,14 @@ main:                                   # @main
 # %bb.0:
 .LBB1_2:
 	leaq	-24(%rbp), %rbx
-	movq	$40, (%rbx)
+	movq	$40, -24(%rbp)
 	pushq	%r12
 	movq	(%rbx), %r10
 	movq	$2, %r12
 	addq	%r12, %r10
 	movq	%r10, (%rbx)
 	popq	%r12
-	movq	(%rbx), %rdi
+	movq	-24(%rbp), %rdi
 	movl	%edi, %eax
 	leaq	-8(%rbp), %rsp
 	popq	%rbx

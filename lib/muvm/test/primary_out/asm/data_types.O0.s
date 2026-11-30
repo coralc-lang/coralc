@@ -9,17 +9,10 @@ readcfg:                                # @readcfg
 	.cfi_startproc
 # %bb.0:
 .LBB21_22:
-	leaq	cfg(%rip), %r11
-	movq	%r11, %rdi
-	movq	(%rdi), %rsi
-	leaq	cfg(%rip), %r11
-	leaq	16(%r11), %rdi
-	leaq	cfg+8(%rip), %r11
-	movq	(%r11), %r8
-	movl	(%rdi), %edi
-	leaq	cfg(%rip), %r11
-	leaq	32(%r11), %r9
-	movl	(%r9), %r9d
+	movq	cfg(%rip), %rsi
+	movq	cfg+8(%rip), %r8
+	movl	cfg+16(%rip), %edi
+	movl	cfg+32(%rip), %r9d
 	addq	%r8, %rsi
 	addq	%r9, %rsi
 	leaq	(%rsi,%rdi,1), %rax
@@ -50,12 +43,8 @@ main:                                   # @main
 	.cfi_def_cfa_offset 48
 # %bb.0:
 .LBB38_39:
-	leaq	u(%rip), %r11
-	movq	%r11, %rdi
-	movq	$77, (%rdi)
-	leaq	u(%rip), %r11
-	movq	%r11, %rdi
-	movq	(%rdi), %rax
+	movq	$77, u(%rip)
+	movq	u(%rip), %rax
 	movq	$9094988921128908188, %r10
 	movq	%r10, %xmm15
 	ucomisd	%xmm15, %xmm0
@@ -64,18 +53,10 @@ main:                                   # @main
 	andb	%r10b, %dil
 	movzbl	%dil, %edi
 	movl	%edi, %ebx
-	leaq	msg(%rip), %r11
-	movq	%r11, %rsi
-	leaq	msg(%rip), %r11
-	leaq	1(%r11), %r8
-	leaq	msg(%rip), %r11
-	leaq	2(%r11), %r9
-	leaq	msg(%rip), %r11
-	leaq	3(%r11), %rdi
-	movzbl	(%rsi), %esi
-	movzbl	(%r8), %r8d
-	movzbl	(%r9), %r9d
-	movzbl	(%rdi), %edi
+	movzbl	msg(%rip), %esi
+	movzbl	msg+1(%rip), %r8d
+	movzbl	msg+2(%rip), %r9d
+	movzbl	msg+3(%rip), %edi
 	movzbl	%sil, %esi
 	movzbl	%r8b, %r8d
 	movzbl	%r9b, %r9d
@@ -86,9 +67,7 @@ main:                                   # @main
 	movq	$9, counter(%rip)
 	movq	counter(%rip), %r13
 	movl	color(%rip), %r14d
-	leaq	arr(%rip), %r11
-	leaq	24(%r11), %rdi
-	movq	(%rdi), %r15
+	movq	arr+24(%rip), %r15
 	call	readcfg
 	movq	%rax, %rdi
 	leal	(%r13,%r14,1), %esi

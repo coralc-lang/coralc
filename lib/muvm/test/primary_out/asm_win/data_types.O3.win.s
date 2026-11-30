@@ -11,12 +11,8 @@ readcfg:                                # @readcfg
 	movq	%xmm0, %rdi
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rsi
-	leaq	cfg(%rip), %r11
-	leaq	16(%r11), %r8
-	movl	(%r8), %r8d
-	leaq	cfg(%rip), %r11
-	leaq	32(%r11), %r9
-	movl	(%r9), %r9d
+	movl	cfg+16(%rip), %r8d
+	movl	cfg+32(%rip), %r9d
 	addq	%rdi, %rsi
 	addq	%rsi, %r9
 	leaq	(%r8,%r9,1), %rax
@@ -38,9 +34,7 @@ main:                                   # @main
 # %bb.0:
 .LBB38_39:
 	movq	$77, u(%rip)
-	leaq	u(%rip), %r11
-	movq	%r11, %rdi
-	movq	(%rdi), %rax
+	movq	u(%rip), %rax
 	movq	$9094988921128908188, %r10
 	movq	%r10, %xmm15
 	ucomisd	%xmm15, %xmm0
@@ -49,15 +43,9 @@ main:                                   # @main
 	andb	%r10b, %dil
 	movzbl	%dil, %edi
 	movzbl	msg(%rip), %esi
-	leaq	msg(%rip), %r11
-	leaq	1(%r11), %r8
-	movzbl	(%r8), %r8d
-	leaq	msg(%rip), %r11
-	leaq	2(%r11), %r9
-	movzbl	(%r9), %r9d
-	leaq	msg(%rip), %r11
-	leaq	3(%r11), %rax
-	movzbl	(%rax), %eax
+	movzbl	msg+1(%rip), %r8d
+	movzbl	msg+2(%rip), %r9d
+	movzbl	msg+3(%rip), %eax
 	movl	%esi, %ecx
 	movzbl	%cl, %ecx
 	movzbl	%r8b, %r8d
@@ -69,19 +57,13 @@ main:                                   # @main
 	addl	%r9d, %esi
 	movq	$9, counter(%rip)
 	movl	color(%rip), %r8d
-	leaq	arr(%rip), %r11
-	leaq	24(%r11), %r9
-	movq	(%r9), %r9
+	movq	arr+24(%rip), %r9
 	movups	cfg(%rip), %xmm0
 	movq	%xmm0, %rax
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rcx
-	leaq	cfg(%rip), %r11
-	leaq	16(%r11), %rdx
-	movl	(%rdx), %edx
-	leaq	cfg(%rip), %r11
-	leaq	32(%r11), %rbx
-	movl	(%rbx), %ebx
+	movl	cfg+16(%rip), %edx
+	movl	cfg+32(%rip), %ebx
 	addq	%rax, %rcx
 	addq	%rcx, %rbx
 	leaq	(%rdx,%rbx,1), %rax

@@ -52,8 +52,7 @@ lag:                                    # @lag
 	jmp	.LBB1_5
 # %bb.4:
 .LBB1_35:
-	leaq	-8(%rdi), %r8
-	movq	(%r8), %r8
+	movq	-8(%rdi), %r8
 	movq	%r8, %rdx
 	jmp	.LBB1_41
 .Lfunc_end1:

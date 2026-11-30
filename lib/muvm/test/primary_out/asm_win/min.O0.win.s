@@ -8,10 +8,8 @@ main:                                   # @main
 	subq	$16, %rsp
 # %bb.0:
 .LBB1_2:
-	leaq	-16(%rbp), %r11
-	movq	$1, (%r11)
-	leaq	-16(%rbp), %r11
-	movq	(%r11), %rdi
+	movq	$1, -16(%rbp)
+	movq	-16(%rbp), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

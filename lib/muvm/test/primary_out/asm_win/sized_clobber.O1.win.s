@@ -8,12 +8,9 @@ fwd:                                    # @fwd
 	subq	$16, %rsp
 # %bb.0:
 .LBB1_3:
-	leaq	-16(%rbp), %r11
-	movl	$10, (%r11)
-	leaq	-12(%rbp), %rsi
-	movl	$20, (%rsi)
-	leaq	-16(%rbp), %r11
-	movl	(%r11), %edi
+	movl	$10, -16(%rbp)
+	movl	$20, -12(%rbp)
+	movl	-16(%rbp), %edi
 	movq	%rdi, %rax
 	movq	%rbp, %rsp
 	popq	%rbp
@@ -32,12 +29,9 @@ dead:                                   # @dead
 	subq	$16, %rsp
 # %bb.0:
 .LBB16_18:
-	leaq	-16(%rbp), %r11
-	movl	$10, (%r11)
-	leaq	-12(%rbp), %rsi
-	movl	(%rsi), %esi
-	leaq	-16(%rbp), %r11
-	movl	$99, (%r11)
+	movl	$10, -16(%rbp)
+	movl	-12(%rbp), %esi
+	movl	$99, -16(%rbp)
 	movq	%rsi, %rax
 	movq	%rbp, %rsp
 	popq	%rbp
@@ -56,11 +50,9 @@ overlap:                                # @overlap
 	subq	$16, %rsp
 # %bb.0:
 .LBB29_31:
-	leaq	-16(%rbp), %r11
 	movq	$1234605616436508552, %r10
-	movq	%r10, (%r11)
-	leaq	-16(%rbp), %r11
-	movl	(%r11), %edi
+	movq	%r10, -16(%rbp)
+	movl	-16(%rbp), %edi
 	movq	%rdi, %rax
 	movq	%rbp, %rsp
 	popq	%rbp

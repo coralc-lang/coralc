@@ -19,18 +19,18 @@ f:                                      # @f
 	movq	%xmm0, %rsi
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rax
-	leaq	-152(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-152(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rbx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r12
-	leaq	-136(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-136(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r13
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rcx
-	leaq	-120(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-120(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rdx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rdi
@@ -38,8 +38,8 @@ f:                                      # @f
 	movq	$100, %r11
 	cmpq	%r11, %r15
 	cmovg	%r11, %r15
-	leaq	-104(%rbp), %rsi
-	movups	(%rsi), %xmm0
+	leaq	-104(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r9
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rsi
@@ -51,8 +51,8 @@ f:                                      # @f
 	movq	%rbx, %r11
 	cmpq	%r11, %r15
 	cmovg	%r11, %r15
-	leaq	-88(%rbp), %rax
-	movups	(%rax), %xmm0
+	leaq	-88(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rbx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rax
@@ -64,8 +64,8 @@ f:                                      # @f
 	movq	%r13, %r11
 	cmpq	%r11, %r15
 	cmovg	%r11, %r15
-	leaq	-72(%rbp), %r12
-	movups	(%r12), %xmm0
+	leaq	-72(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r13
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r12
@@ -77,8 +77,8 @@ f:                                      # @f
 	movq	%rdx, %r11
 	cmpq	%r11, %r15
 	cmovg	%r11, %r15
-	leaq	-56(%rbp), %r8
-	movups	(%r8), %xmm0
+	leaq	-56(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rcx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r8

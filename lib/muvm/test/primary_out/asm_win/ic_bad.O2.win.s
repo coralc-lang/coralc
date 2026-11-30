@@ -9,14 +9,12 @@ main:                                   # @main
 # %bb.0:
 .LBB1_2:
 	leaq	-96(%rbp), %rdi
-	leaq	-88(%rbp), %r9
-	leaq	-80(%rbp), %rsi
 	xorl	%ecx, %ecx
 # %bb.2:
 .LBB1_45:
-	movq	(%rdi), %rdx
+	movq	-96(%rbp), %rdx
 	addq	$1, %rdx
-	movq	%rdx, (%rdi)
+	movq	%rdx, -96(%rbp)
 	addq	$1, %rcx
 	cmpq	$4, %rcx
 	jge	.Lphi1_70_f
@@ -25,9 +23,9 @@ main:                                   # @main
 	xorl	%edi, %edi
 # %bb.3:
 .LBB1_50:
-	movq	(%r9), %rax
+	movq	-88(%rbp), %rax
 	addq	$1, %rax
-	movq	%rax, (%r9)
+	movq	%rax, -88(%rbp)
 	leaq	1(%rdi), %rax
 	cmpq	$4, %rax
 	jge	.Lphi1_85_f
@@ -37,9 +35,9 @@ main:                                   # @main
 	xorl	%edi, %edi
 # %bb.4:
 .LBB1_55:
-	movq	(%rsi), %r8
+	movq	-80(%rbp), %r8
 	addq	$1, %r8
-	movq	%r8, (%rsi)
+	movq	%r8, -80(%rbp)
 	leaq	1(%rdi), %r8
 	cmpq	$4, %r8
 	jge	.LBB1_9

@@ -21,10 +21,9 @@ main:                                   # @main
 	movq	%r8, %r11
 	imulq	$8, %r11
 	addq	%r11, %rsi
-	leaq	-40(%rbp), %rdi
 	movq	$1, (%rsi)
-	movq	$2, (%rdi)
-	movq	(%rdi), %rdi
+	movq	$2, -40(%rbp)
+	movq	-40(%rbp), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

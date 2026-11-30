@@ -35,11 +35,11 @@ main:                                   # @main
 # %bb.0:
 .LBB6_8:
 	leaq	-24(%rbp), %rbx
-	movq	$1, (%rbx)
+	movq	$1, -24(%rbp)
 	movq	%rbx, %rdi
 	call	touch
-	movq	$2, (%rbx)
-	movq	(%rbx), %rdi
+	movq	$2, -24(%rbp)
+	movq	-24(%rbp), %rdi
 	movl	%edi, %eax
 	leaq	-8(%rbp), %rsp
 	popq	%rbx

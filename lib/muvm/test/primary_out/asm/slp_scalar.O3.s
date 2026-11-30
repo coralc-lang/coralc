@@ -18,17 +18,14 @@ f:                                      # @f
 	leaq	-64(%rbp), %r9
 	leaq	-128(%rbp), %r8
 	leaq	-192(%rbp), %rdi
-	movq	(%r9), %rsi
-	movq	(%r8), %rax
+	movq	-64(%rbp), %rsi
+	movq	-128(%rbp), %rax
 	addq	%rax, %rsi
-	movq	%rsi, (%rdi)
-	leaq	-48(%rbp), %r9
-	movq	(%r9), %r9
-	leaq	-112(%rbp), %r8
-	movq	(%r8), %r8
+	movq	%rsi, -192(%rbp)
+	movq	-48(%rbp), %r9
+	movq	-112(%rbp), %r8
 	addq	%r8, %r9
-	leaq	-176(%rbp), %rdi
-	movq	%r9, (%rdi)
+	movq	%r9, -176(%rbp)
 	movq	%rsi, %rax
 	movq	%rbp, %rsp
 	popq	%rbp

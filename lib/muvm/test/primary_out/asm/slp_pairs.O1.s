@@ -15,50 +15,30 @@ f:                                      # @f
 	subq	$192, %rsp
 # %bb.0:
 .LBB1_2:
-	leaq	-64(%rbp), %r11
-	movq	(%r11), %rax
-	leaq	-128(%rbp), %r11
-	movq	(%r11), %r9
+	movq	-64(%rbp), %rax
+	movq	-128(%rbp), %r9
 	addq	%r9, %rax
-	leaq	-192(%rbp), %r11
-	movq	%rax, (%r11)
-	leaq	-56(%rbp), %r9
-	movq	(%r9), %r9
-	leaq	-120(%rbp), %rax
-	movq	(%rax), %rax
+	movq	%rax, -192(%rbp)
+	movq	-56(%rbp), %r9
+	movq	-120(%rbp), %rax
 	addq	%rax, %r9
-	leaq	-184(%rbp), %rax
-	movq	%r9, (%rax)
-	leaq	-48(%rbp), %r9
-	movq	(%r9), %r9
-	leaq	-112(%rbp), %rax
-	movq	(%rax), %rax
+	movq	%r9, -184(%rbp)
+	movq	-48(%rbp), %r9
+	movq	-112(%rbp), %rax
 	addq	%rax, %r9
-	leaq	-176(%rbp), %rax
-	movq	%r9, (%rax)
-	leaq	-40(%rbp), %r9
-	movq	(%r9), %r9
-	leaq	-104(%rbp), %rax
-	movq	(%rax), %rax
+	movq	%r9, -176(%rbp)
+	movq	-40(%rbp), %r9
+	movq	-104(%rbp), %rax
 	addq	%rax, %r9
-	leaq	-168(%rbp), %rax
-	movq	%r9, (%rax)
-	leaq	-32(%rbp), %r9
-	movq	(%r9), %r9
-	leaq	-96(%rbp), %rax
-	movq	(%rax), %rax
+	movq	%r9, -168(%rbp)
+	movq	-32(%rbp), %r9
+	movq	-96(%rbp), %rax
 	addq	%rax, %r9
-	leaq	-160(%rbp), %rax
-	movq	%r9, (%rax)
-	leaq	-24(%rbp), %r8
-	movq	(%r8), %r8
-	leaq	-88(%rbp), %rsi
-	movq	(%rsi), %rsi
+	movq	%r9, -160(%rbp)
+	movq	-24(%rbp), %r8
+	movq	-88(%rbp), %rsi
 	addq	%rsi, %r8
-	leaq	-152(%rbp), %rsi
-	movq	%r8, (%rsi)
-	leaq	-192(%rbp), %r11
-	movq	(%r11), %rax
+	movq	%r8, -152(%rbp)
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp

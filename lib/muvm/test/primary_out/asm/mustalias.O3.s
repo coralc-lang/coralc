@@ -9,9 +9,7 @@ ma:                                     # @ma
 	.cfi_startproc
 # %bb.0:
 .LBB2_4:
-	leaq	arr(%rip), %r11
-	movq	%r11, %rsi
-	movq	(%rsi), %r8
+	movq	arr(%rip), %r8
 	leaq	arr(%rip), %r11
 	leaq	8(%r11), %rsi
 	xorl	%r9d, %r9d

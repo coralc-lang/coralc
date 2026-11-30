@@ -18,7 +18,7 @@ main:                                   # @main
 # %bb.0:
 .LBB1_3:
 	leaq	-24(%rbp), %rbx
-	movq	$1, (%rbx)
+	movq	$1, -24(%rbp)
 	movq	%rbx, %rcx
 	movq	$6, %rdx
 	movq	(%rcx), %rax
@@ -28,8 +28,8 @@ main:                                   # @main
 	lock	cmpxchgq %r8, (%rcx)
 	jne	.Lmain_rmw8
 	movq	%rax, %rdi
-	movq	$2, (%rbx)
-	movq	(%rbx), %rdi
+	movq	$2, -24(%rbp)
+	movq	-24(%rbp), %rdi
 	movl	%edi, %eax
 	leaq	-8(%rbp), %rsp
 	popq	%rbx

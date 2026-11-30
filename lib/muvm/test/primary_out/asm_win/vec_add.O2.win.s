@@ -18,62 +18,62 @@ f:                                      # @f
 	paddq	%xmm1, %xmm2
 	movq	%xmm2, %rdi
 	movups	%xmm2, (%rsi)
-	leaq	-112(%rbp), %rax
-	movups	(%rax), %xmm0
-	leaq	-240(%rbp), %rax
-	movups	(%rax), %xmm1
+	leaq	-112(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-240(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-368(%rbp), %rax
-	movups	%xmm2, (%rax)
-	leaq	-96(%rbp), %rax
-	movups	(%rax), %xmm0
-	leaq	-224(%rbp), %rax
-	movups	(%rax), %xmm1
+	leaq	-368(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-96(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-224(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-352(%rbp), %rax
-	movups	%xmm2, (%rax)
-	leaq	-80(%rbp), %rax
-	movups	(%rax), %xmm0
-	leaq	-208(%rbp), %rax
-	movups	(%rax), %xmm1
+	leaq	-352(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-80(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-208(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-336(%rbp), %rax
-	movups	%xmm2, (%rax)
-	leaq	-64(%rbp), %rax
-	movups	(%rax), %xmm0
-	leaq	-192(%rbp), %rax
-	movups	(%rax), %xmm1
+	leaq	-336(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-64(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-192(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-320(%rbp), %rax
-	movups	%xmm2, (%rax)
-	leaq	-48(%rbp), %rax
-	movups	(%rax), %xmm0
-	leaq	-176(%rbp), %rax
-	movups	(%rax), %xmm1
+	leaq	-320(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-48(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-176(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-304(%rbp), %rax
-	movups	%xmm2, (%rax)
-	leaq	-32(%rbp), %rax
-	movups	(%rax), %xmm0
-	leaq	-160(%rbp), %rax
-	movups	(%rax), %xmm1
+	leaq	-304(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-32(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-160(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-288(%rbp), %rax
-	movups	%xmm2, (%rax)
-	leaq	-16(%rbp), %r9
-	movups	(%r9), %xmm0
-	leaq	-144(%rbp), %r8
-	movups	(%r8), %xmm1
+	leaq	-288(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-16(%rbp), %r11
+	movups	(%r11), %xmm0
+	leaq	-144(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm0, %xmm2
 	paddq	%xmm1, %xmm2
-	leaq	-272(%rbp), %rsi
-	movups	%xmm2, (%rsi)
+	leaq	-272(%rbp), %r11
+	movups	%xmm2, (%r11)
 	movq	%rdi, %rax
 	movdqa	0(%rsp), %xmm15
 	movq	%rbp, %rsp

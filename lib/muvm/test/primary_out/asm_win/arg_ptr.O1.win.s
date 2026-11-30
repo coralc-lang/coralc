@@ -24,13 +24,13 @@ main:                                   # @main
 	subq	$24, %rsp
 # %bb.0:
 .LBB7_8:
+	leaq	-24(%rbp), %rbx
 	subq	$32, %rsp
-	leaq	-24(%rbp), %rcx
+	movq	%rbx, %rcx
 	movq	$5, %rdx
 	call	write
 	addq	$32, %rsp
-	leaq	-24(%rbp), %r11
-	movq	(%r11), %rdi
+	movq	-24(%rbp), %rdi
 	movl	%edi, %eax
 	leaq	-8(%rbp), %rsp
 	popq	%rbx

@@ -9,6 +9,7 @@ main:                                   # @main
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB1_3:
+	leaq	-16(%rbp), %rsi
 	testq	%rdi, %rdi
 	jne	.LBB1_5
 	movq	%r9, %r10
@@ -18,8 +19,8 @@ main:                                   # @main
 	jmp	.LBB1_6
 # %bb.1:
 .LBB1_5:
-	leaq	-16(%rbp), %r8
-	leaq	-16(%rbp), %r9
+	movq	%rsi, %r8
+	movq	%rsi, %r9
 # %bb.2:
 .LBB1_6:
 	cmpq	$10, %rdi

@@ -15,22 +15,14 @@ f:                                      # @f
 	subq	$192, %rsp
 # %bb.0:
 .LBB1_2:
-	leaq	-64(%rbp), %r11
-	movq	(%r11), %rax
-	leaq	-128(%rbp), %r11
-	movq	(%r11), %r9
+	movq	-64(%rbp), %rax
+	movq	-128(%rbp), %r9
 	addq	%r9, %rax
-	leaq	-192(%rbp), %r11
-	movq	%rax, (%r11)
-	leaq	-48(%rbp), %r8
-	movq	(%r8), %r8
-	leaq	-112(%rbp), %rsi
-	movq	(%rsi), %rsi
+	movq	%rax, -192(%rbp)
+	movq	-48(%rbp), %r8
+	movq	-112(%rbp), %rsi
 	addq	%rsi, %r8
-	leaq	-176(%rbp), %rsi
-	movq	%r8, (%rsi)
-	leaq	-192(%rbp), %r11
-	movq	(%r11), %rax
+	movq	%r8, -176(%rbp)
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp

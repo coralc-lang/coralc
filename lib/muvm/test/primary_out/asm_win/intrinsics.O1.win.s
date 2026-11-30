@@ -319,8 +319,7 @@ main:                                   # @main
 	sete	%dil
 	movzbl	%dil, %edi
 	movl	%edi, %r13d
-	leaq	-36(%rbp), %rdi
-	movb	$66, (%rdi)
+	movb	$66, -36(%rbp)
 	subq	$32, %rsp
 	movq	%rbx, %rcx
 	movq	%r12, %rdx

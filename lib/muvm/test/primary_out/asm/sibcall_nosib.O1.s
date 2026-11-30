@@ -30,12 +30,10 @@ wrap:                                   # @wrap
 	movq	%rsp, %rbp
 	.cfi_def_cfa_register %rbp
 	subq	$16, %rsp
+	movq	%rdi, %rsi
 # %bb.0:
 .LBB7_9:
-	leaq	-16(%rbp), %r11
-	movq	%rdi, (%r11)
-	leaq	-16(%rbp), %r11
-	movq	(%r11), %rsi
+	movq	%rsi, -16(%rbp)
 	movq	%rsi, %rdi
 	call	leaf
 	movq	%rbp, %rsp

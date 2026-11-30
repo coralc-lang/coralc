@@ -9,12 +9,10 @@ main:                                   # @main
 	movdqa	%xmm15, 0(%rsp)
 # %bb.0:
 .LBB1_2:
-	leaq	-16(%rbp), %r11
-	movq	$42, (%r11)
-	leaq	-16(%rbp), %r11
-	movl	(%r11), %edi
-	leaq	-24(%rbp), %r11
-	movq	(%r11), %rax
+	leaq	-16(%rbp), %rdi
+	movq	$42, -16(%rbp)
+	movl	-16(%rbp), %edi
+	movq	-24(%rbp), %rax
 	movq	$4607182418800017408, %r10
 	movq	%r10, %xmm15
 	ucomisd	%xmm15, %xmm0

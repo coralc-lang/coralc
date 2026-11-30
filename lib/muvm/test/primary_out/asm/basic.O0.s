@@ -15,15 +15,11 @@ main:                                   # @main
 	subq	$32, %rsp
 # %bb.0:
 .LBB1_2:
-	leaq	-32(%rbp), %rdi
-	leaq	-31(%rbp), %rsi
-	movq	$1, (%rdi)
-	movq	$2, (%rsi)
-	leaq	-16(%rbp), %r11
-	movq	$3, (%r11)
-	movq	(%rdi), %rsi
-	leaq	-16(%rbp), %r11
-	movq	(%r11), %r8
+	movq	$1, -16(%rbp)
+	movq	$2, -15(%rbp)
+	movq	$3, -32(%rbp)
+	movq	-16(%rbp), %rsi
+	movq	-32(%rbp), %r8
 	leaq	(%rsi,%r8,1), %rdi
 	addq	%rsi, %rdi
 	movl	%edi, %eax

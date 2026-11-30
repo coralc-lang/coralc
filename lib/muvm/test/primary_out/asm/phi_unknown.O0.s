@@ -46,6 +46,7 @@ main:                                   # @main
 	movq	%rdi, %rbx
 # %bb.0:
 .LBB5_7:
+	leaq	-32(%rbp), %r12
 	call	mkptr
 	movq	%rax, %rdi
 	testq	%rbx, %rbx
@@ -68,7 +69,7 @@ main:                                   # @main
 	retq
 # %bb.1:
 .LBB5_8:
-	leaq	-32(%rbp), %rsi
+	movq	%r12, %rsi
 	jmp	.LBB5_10
 .Lfunc_end5:
 	.size	main, .Lfunc_end5-main

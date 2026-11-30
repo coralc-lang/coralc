@@ -9,12 +9,13 @@ main:                                   # @main
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB1_3:
+	leaq	-16(%rbp), %rsi
 	testq	%rdi, %rdi
 	je	.LBB1_4
 # %bb.2:
 .LBB1_5:
-	leaq	-16(%rbp), %r8
-	leaq	-16(%rbp), %r9
+	movq	%rsi, %r8
+	movq	%rsi, %r9
 # %bb.3:
 .LBB1_6:
 	leaq	1(%rdi), %rcx

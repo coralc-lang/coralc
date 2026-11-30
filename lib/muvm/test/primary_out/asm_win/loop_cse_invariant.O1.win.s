@@ -9,14 +9,12 @@ run:                                    # @run
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB1_3:
-	leaq	-32(%rbp), %r11
-	movq	$99, (%r11)
+	movq	$99, -32(%rbp)
 	xorl	%r8d, %r8d
 	xorl	%r9d, %r9d
 # %bb.1:
 .LBB1_4:
-	leaq	-32(%rbp), %r11
-	movq	(%r11), %rax
+	movq	-32(%rbp), %rax
 	addq	$7, %rax
 	imulq	$2, %rax
 	addq	%rax, %r9

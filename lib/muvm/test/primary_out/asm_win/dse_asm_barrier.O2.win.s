@@ -12,10 +12,10 @@ main:                                   # @main
 .LBB1_3:
 	leaq	-24(%rbp), %rbx
 	leaq	-40(%rbp), %rdi
-	movq	$1, (%rbx)
+	movq	$1, -24(%rbp)
 	movq	0(%rbx), %r10
 	movq	%r10, (%rdi)
-	movq	$2, (%rbx)
+	movq	$2, -24(%rbp)
 	movl	$2, %eax
 	movdqa	0(%rsp), %xmm15
 	leaq	-8(%rbp), %rsp

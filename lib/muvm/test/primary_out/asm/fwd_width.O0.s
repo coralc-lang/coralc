@@ -17,8 +17,8 @@ f:                                      # @f
 .LBB1_2:
 	leaq	-16(%rbp), %rdi
 	movq	$5, %rsi
-	movl	%esi, (%rdi)
-	movq	(%rdi), %rax
+	movl	%esi, -16(%rbp)
+	movq	-16(%rbp), %rax
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp

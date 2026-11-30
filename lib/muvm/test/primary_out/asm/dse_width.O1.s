@@ -16,9 +16,9 @@ f:                                      # @f
 # %bb.0:
 .LBB1_3:
 	leaq	-16(%rbp), %rdi
-	movq	$111, (%rdi)
-	movl	$7, (%rdi)
-	movq	(%rdi), %rdi
+	movq	$111, -16(%rbp)
+	movl	$7, -16(%rbp)
+	movq	-16(%rbp), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp
@@ -46,9 +46,9 @@ g:                                      # @g
 # %bb.0:
 .LBB12_14:
 	leaq	-16(%rbp), %rdi
-	movl	$7, (%rdi)
-	movq	$222, (%rdi)
-	movq	(%rdi), %rdi
+	movl	$7, -16(%rbp)
+	movq	$222, -16(%rbp)
+	movq	-16(%rbp), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

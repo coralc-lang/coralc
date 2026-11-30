@@ -21,13 +21,10 @@ wrap:                                   # @wrap
 	pushq	%rbp
 	movq	%rsp, %rbp
 	subq	$16, %rsp
-	movq	%rcx, %rdi
+	movq	%rcx, %rsi
 # %bb.0:
 .LBB7_9:
-	leaq	-16(%rbp), %r11
-	movq	%rdi, (%r11)
-	leaq	-16(%rbp), %r11
-	movq	(%r11), %rsi
+	movq	%rsi, -16(%rbp)
 	subq	$32, %rsp
 	movq	%rsi, %rcx
 	addq	$32, %rsp

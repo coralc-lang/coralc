@@ -33,9 +33,8 @@ dead:                                   # @dead
 # %bb.0:
 .LBB16_18:
 	leaq	-16(%rbp), %rdi
-	leaq	-12(%rbp), %rsi
-	movl	(%rsi), %esi
-	movl	$99, (%rdi)
+	movl	-12(%rbp), %esi
+	movl	$99, -16(%rbp)
 	movl	%esi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp
@@ -64,8 +63,8 @@ overlap:                                # @overlap
 .LBB29_31:
 	leaq	-16(%rbp), %rdi
 	movq	$1234605616436508552, %r10
-	movq	%r10, (%rdi)
-	movl	(%rdi), %edi
+	movq	%r10, -16(%rbp)
+	movl	-16(%rbp), %edi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

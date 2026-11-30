@@ -85,28 +85,28 @@ main:                                   # @main
 	movq	%xmm0, %rsi
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rdx
-	leaq	-144(%rbp), %r8
-	movups	(%r8), %xmm0
+	leaq	-144(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r8
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rbx
-	leaq	-128(%rbp), %r9
-	movups	(%r9), %xmm0
+	leaq	-128(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r9
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r12
-	leaq	-112(%rbp), %rax
-	movups	(%rax), %xmm0
+	leaq	-112(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rax
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r13
-	leaq	-96(%rbp), %rcx
-	movups	(%rcx), %xmm0
+	leaq	-96(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rcx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r14
-	leaq	-80(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-80(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rdi
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r15

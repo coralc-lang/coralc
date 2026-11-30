@@ -16,11 +16,13 @@ main:                                   # @main
 	movq	%rdi, %r8
 # %bb.0:
 .LBB1_3:
+	leaq	-16(%rbp), %rdi
+	leaq	-32(%rbp), %rsi
 	testq	%r8, %r8
 	je	.LBB1_4
 # %bb.2:
 .LBB1_5:
-	leaq	-32(%rbp), %r8
+	movq	%rsi, %r8
 # %bb.3:
 .LBB1_6:
 	movq	$77, (%r8)
@@ -33,7 +35,7 @@ main:                                   # @main
 	retq
 # %bb.1:
 .LBB1_4:
-	leaq	-16(%rbp), %r8
+	movq	%rdi, %r8
 	jmp	.LBB1_6
 .Lfunc_end1:
 	.size	main, .Lfunc_end1-main

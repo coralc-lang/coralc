@@ -17,7 +17,7 @@ use muvm::target::primary::x86_64::_linux::regs;
 use muvm::target::primary::x86_64::_linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::_linux::prologue;
 
-use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, allocaOffOf, allocaSlotFor, argRegPhys, asmSymName, blockIndexOf, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFree };
+use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, allocaOffOf, allocaSizeOf, allocaSlotFor, argRegPhys, asmSymName, blockIndexOf, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, memAddrFold, memAddrKey, memKeyMayAlias, memTypeTag, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFree };
 use muvm::target::primary::x86_64::_linux::isel_int { iselAbs, iselAlu, iselBitop, iselCast, iselDivRem, iselICmp, iselMinMax, iselMulHi, iselSelect, iselShift };
 use muvm::target::primary::x86_64::_linux::isel_mem { iselAlloca, iselExtractValue, iselGep, iselInsertValue, iselLoad, iselStore };
 use muvm::target::primary::x86_64::_linux::isel_float { iselFAbs, iselFArith, iselFCast, iselFCmp, iselFma };
@@ -559,44 +559,107 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
     ec.func = func;
     ec.ictx = ctx;
 
-    /* load-CSE pre-pass: pair redundant loads before vreg sizing so
-     * aliases are consistent through liveness and emission */
+    /* emit-level memory CSE pre-pass: per block, track known memory
+     * contents keyed by folded address (root kind + root + byte acc +
+     * width) so redundant loads alias earlier loads AND store->load
+     * forwards. Entries die only on may-alias stores — unrelated
+     * globals/allocas no longer flush the whole table. Calls, inline
+     * asm, atomics, fences and gc points clear everything. Runs before
+     * vreg sizing so cseAdd aliases stay consistent through liveness. */
     for (u32 b = 0; b < func->nblocks; b++)
     {
         IrBlock* bb = func->blocks[b];
         if (bb == null) continue;
-        usize[32] caddr; usize[32] cval; u32[32] cw; u32 cn = 0;
+        u32[32] mk; IrValue*[32] mroot; i64[32] macc;
+        u32[32] mw; IrValue*[32] mval; u32 mn = 0;
         for (u32 i = 0; i < bb->ninsts; i++)
         {
             IrInst* inst = bb->insts[i];
             if (inst == null) continue;
-            if (inst->opcode == IrOpcode::Store || inst->opcode == IrOpcode::Call ||
+            if (inst->opcode == IrOpcode::Call ||
                 inst->opcode == IrOpcode::InlineAsm || irOpcodeIsAtomic(inst->opcode) ||
                 inst->opcode == IrOpcode::Fence ||
                 inst->opcode == IrOpcode::GcRoot || inst->opcode == IrOpcode::GcWriteBarrier ||
-                inst->opcode == IrOpcode::GcSafepoint)
-            { cn = 0; continue; }
+                inst->opcode == IrOpcode::GcSafepoint ||
+                inst->opcode == IrOpcode::InsertValue)
+            { mn = 0; continue; }
+            if (inst->opcode == IrOpcode::Store && inst->nops > 1)
+            {
+                IrValue* val = inst->ops[0];
+                IrValue* addr = inst->ops[1];
+                /* aggregate stores go through rep movsb — unknown
+                 * extent semantics, flush everything */
+                if (val != null && val->type != null &&
+                    (val->type->kind == IrTypeKind::Struct ||
+                     val->type->kind == IrTypeKind::Array ||
+                     val->type->kind == IrTypeKind::Union))
+                { mn = 0; continue; }
+                IrValue* sroot = null; i64 sacc = 0;
+                u32 sk = memAddrKey(&ec, addr, &sroot, &sacc);
+                u32 sw = val != null && val->type != null
+                    ? (u32)ctx->irTypeSizeOf(val->type) : 0;
+                if (sw == 0) sw = 8;
+                if (sk == 0) { mn = 0; continue; }
+                /* kill entries this store may overwrite */
+                u32 w = 0;
+                while (w < mn)
+                {
+                    i64 b0 = macc[w];
+                    i64 b1 = b0 + (i64)(mw[w] & 0xFFFFu);
+                    i64 a0 = sacc;
+                    i64 a1 = sacc + (i64)sw;
+                    bool overlap = !(b1 <= a0 || a1 <= b0);
+                    if (overlap && memKeyMayAlias(mk[w], mroot[w], sk, sroot))
+                    {
+                        mn--;
+                        mk[w] = mk[mn]; mroot[w] = mroot[mn]; macc[w] = macc[mn];
+                        mw[w] = mw[mn]; mval[w] = mval[mn];
+                        continue;
+                    }
+                    w++;
+                }
+                /* record for store->load forwarding (vreg values only —
+                 * consts have no vreg to alias); tag keeps int and float
+                 * entries distinct so a gpr value never forwards into an
+                 * xmm consumer */
+                if (isVRegOperand(val) && mn < 32)
+                {
+                    mk[mn] = sk; mroot[mn] = sroot; macc[mn] = sacc;
+                    mw[mn] = sw | (memTypeTag(val->type) << 16);
+                    mval[mn] = val; mn++;
+                }
+                continue;
+            }
             if (inst->opcode != IrOpcode::Load || inst->nops < 1) continue;
             /* aggregate loads yield the pointer itself, not loaded
-             * data — never CSE them against scalar/vector loads */
+             * data — never CSE them against scalar/vector loads; vector
+             * loads go through simdVecLoad and have no mem record */
             IrType* lt = inst->base.type;
             if (lt != null && (lt->kind == IrTypeKind::Struct ||
-                lt->kind == IrTypeKind::Array || lt->kind == IrTypeKind::Union))
+                lt->kind == IrTypeKind::Array || lt->kind == IrTypeKind::Union ||
+                lt->kind == IrTypeKind::Vector))
                 continue;
-            IrValue* addr = canonAddr(&ec, inst->ops[0]);
-            u32 w = inst->base.type != null ? inst->base.type->width : 64;
+            IrValue* lroot = null; i64 lacc = 0;
+            u32 lk = memAddrKey(&ec, inst->ops[0], &lroot, &lacc);
+            if (lk == 0) continue;
+            u32 lw = lt != null ? (u32)ctx->irTypeSizeOf(lt) : 0;
+            if (lw == 0) lw = (lt != null ? lt->width : 64) / 8;
+            if (lw == 0) continue;
+            lw |= memTypeTag(lt) << 16;
             IrValue* hit = null;
-            for (u32 k = 0; k < cn; k++)
-                if (caddr[k] == (usize)addr && cw[k] == w) { hit = (IrValue*)(usize)cval[k]; break; }
+            for (u32 k = 0; k < mn; k++)
+                if (mk[k] == lk && mroot[k] == lroot && macc[k] == lacc &&
+                    mw[k] == lw) { hit = mval[k]; break; }
             if (hit != null)
             {
                 /* canonical: follow existing alias chain */
                 IrValue* canon = ec.cseFind(hit);
                 ec.cseAdd(&inst->base, canon != null ? canon : hit);
             }
-            else if (cn < 32)
+            else if (mn < 32)
             {
-                caddr[cn] = (usize)addr; cval[cn] = (usize)&inst->base; cw[cn] = w; cn++;
+                mk[mn] = lk; mroot[mn] = lroot; macc[mn] = lacc;
+                mw[mn] = lw; mval[mn] = &inst->base; mn++;
             }
         }
     }
@@ -625,6 +688,22 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
         }
     }
     runRegAlloc(&ec);
+
+    /* pre-assign every alloca's frame slot up front: memAddrFold and
+     * the loadToReg remat path resolve allocaOffOf during isel, which
+     * must not depend on the alloca inst having been emitted yet.
+     * Inst order here matches iselAlloca's would-be assignment order. */
+    for (u32 b = 0; b < func->nblocks; b++)
+    {
+        IrBlock* bb = func->blocks[b];
+        if (bb == null) continue;
+        for (u32 i = 0; i < bb->ninsts; i++)
+        {
+            IrInst* inst = bb->insts[i];
+            if (inst == null || inst->opcode != IrOpcode::Alloca) continue;
+            allocaSlotFor(&ec, &inst->base, allocaSizeOf(&ec, &inst->base));
+        }
+    }
 
     /* mark compares whose only use is a fused condbr: iselCondBr re-uses
      * the icmp operands directly, so the setcc result would be dead. */
@@ -665,13 +744,26 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
                     inst->ops[gi]->kind != IrValueKind::ConstInt)
                     allConst = false;
             if (!allConst) continue;
+            /* a gep feeding a load/store address operand can also fold
+             * — but only when memAddrFold can express the whole chain
+             * (sym/alloca/vreg root). Check once per gep. */
+            IrValue* groot = null;
+            i64 gdisp = 0;
+            bool rootOK = memAddrFold(&ec, &inst->base, &groot, &gdisp) != 0;
             bool foldable = true;
             for (u32 ui = 0; ui < inst->base.nusers; ui++)
             {
                 IrInst* u = inst->base.users[ui];
-                if (u == null || u->opcode != IrOpcode::Gep || u->nops < 1 ||
-                    u->ops[0] != &inst->base)
-                { foldable = false; break; }
+                if (u == null) { foldable = false; break; }
+                if (u->opcode == IrOpcode::Gep && u->nops >= 1 &&
+                    u->ops[0] == &inst->base) continue;
+                if (rootOK &&
+                    ((u->opcode == IrOpcode::Load && u->nops > 0 &&
+                      u->ops[0] == &inst->base) ||
+                     (u->opcode == IrOpcode::Store && u->nops > 1 &&
+                      u->ops[1] == &inst->base)))
+                    continue;
+                foldable = false; break;
             }
             if (foldable)
             {
@@ -723,6 +815,11 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
                         u->ops[gi]->kind != IrValueKind::ConstInt)
                         uc = false;
                 if (!uc) { foldable = false; break; }
+                /* the gep must itself be folded away — a gep used as a
+                 * value (store data, call arg, ...) keeps the alloca's
+                 * address materialized even though the gep "uses" it */
+                u32 gv = ec.vregFor(&u->base);
+                if (ec.vregs[gv].noEmit == 0) { foldable = false; break; }
             }
             if (!foldable) continue;
             IrType* et = inst->base.type;

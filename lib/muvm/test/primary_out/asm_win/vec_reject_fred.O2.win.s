@@ -13,16 +13,16 @@ f:                                      # @f
 	movups	(%rdi), %xmm0
 	movaps	%xmm0, %xmm8
 	pshufd	$0x4E, %xmm0, %xmm6
-	leaq	-48(%rbp), %rsi
-	movups	(%rsi), %xmm0
+	leaq	-48(%rbp), %r11
+	movups	(%r11), %xmm0
 	movaps	%xmm0, %xmm7
 	pshufd	$0x4E, %xmm0, %xmm4
-	leaq	-32(%rbp), %rsi
-	movups	(%rsi), %xmm0
+	leaq	-32(%rbp), %r11
+	movups	(%r11), %xmm0
 	movaps	%xmm0, %xmm5
 	pshufd	$0x4E, %xmm0, %xmm2
-	leaq	-16(%rbp), %rdi
-	movups	(%rdi), %xmm0
+	leaq	-16(%rbp), %r11
+	movups	(%r11), %xmm0
 	movaps	%xmm0, %xmm3
 	pshufd	$0x4E, %xmm0, %xmm1
 	movq	$0, %r10

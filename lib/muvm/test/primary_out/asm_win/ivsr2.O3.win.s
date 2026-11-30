@@ -73,9 +73,10 @@ ptriv:                                  # @ptriv
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB41_43:
+	leaq	-64(%rbp), %rsi
 	xorl	%r8d, %r8d
 	xorl	%eax, %eax
-	leaq	-64(%rbp), %r9
+	movq	%rsi, %r9
 # %bb.1:
 .LBB41_44:
 	cmpq	%rdi, %r8

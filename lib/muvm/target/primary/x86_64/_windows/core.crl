@@ -138,16 +138,16 @@ pub struct WinEmitCtx
     IrValue** cseTo;
     u32 ncse;
     u32 capCse;
+    /* known-memory table for emit-level load CSE + store->load
+     * forwarding, keyed by folded address (root, byte acc, byte width).
+     * Entries record either a prior load's result or a stored value;
+     * iselLoad skips emission only for loads the pre-pass already
+     * cseAdd-aliased, so a hit here just gates that skip. */
     usize[32] memAddr;
+    i64[32] memAcc;
     usize[32] memVal;
     u32[32] memW;
     u32 nmem;
-    /* store->load forwarding: addr -> stored IrValue (vreg alias,
-     * zero instructions — tighter than a mov) */
-    usize[16] stAddr;
-    usize[16] stVal;
-    u32[16] stW;
-    u32 nst;
     str labelPrefix;
     /* div pairing: rax/rdx still hold quot/rem for (divA,divB,divSigned)
      * from the immediately preceding div-family inst — a following
@@ -194,7 +194,6 @@ pub struct WinEmitCtx
             .ncse = 0,
             .capCse = 0,
             .nmem = 0,
-            .nst = 0,
             .labelPrefix = str::empty(),
             .divA = null,
             .divB = null,
@@ -339,44 +338,62 @@ pub struct WinEmitCtx
         return null;
     }
 
-    pub void memClear() { self.nmem = 0; self.nst = 0; }
+    pub void memClear() { self.nmem = 0; }
 
-    /* record a scalar store for load forwarding; same-addr entries are
-     * replaced (latest store wins) */
-    pub void stRecord(IrValue* addr, IrValue* val, u32 w)
+    /* kind of a memAddrKey root, recomputed for kill decisions */
+    pub u32 memKindOf(IrValue* r)
     {
-        if (addr == null || val == null) return;
-        for (u32 i = 0; i < self.nst; i++)
-            if (self.stAddr[i] == (usize)addr) { self.nst = i; break; }
-        if (self.nst >= 16) self.nst = 0;
-        self.stAddr[self.nst] = (usize)addr;
-        self.stVal[self.nst] = (usize)val;
-        self.stW[self.nst] = w;
-        self.nst++;
+        if (r == null) return 0;
+        if (r->kind == IrValueKind::Global || r->kind == IrValueKind::Func ||
+            r->kind == IrValueKind::StringConst) return 1;
+        if (r->kind == IrValueKind::Inst &&
+            ((IrInst*)r)->opcode == IrOpcode::Alloca) return 2;
+        if (isVRegOperand(r)) return 3;
+        return 0;
     }
 
-    pub IrValue* stLookup(IrValue* addr, u32 w)
+    /* drop entries a store at (root,acc,w) may overwrite: byte-range
+     * overlap AND root-object may-alias, same rule as the pre-pass */
+    pub void memKill(IrValue* root, i64 acc, u32 w)
     {
-        if (addr == null) return null;
-        for (u32 i = 0; i < self.nst; i++)
-            if (self.stAddr[i] == (usize)addr && self.stW[i] == w)
-                return (IrValue*)(usize)self.stVal[i];
-        return null;
+        u32 k = self.memKindOf(root);
+        u32 i = 0;
+        while (i < self.nmem)
+        {
+            IrValue* er = (IrValue*)(usize)self.memAddr[i];
+            i64 b0 = self.memAcc[i];
+            i64 b1 = b0 + (i64)(self.memW[i] & 0xFFFFu);
+            i64 a0 = acc;
+            i64 a1 = acc + (i64)w;
+            bool overlap = !(b1 <= a0 || a1 <= b0);
+            if (overlap && memKeyMayAlias(self.memKindOf(er), er, k, root))
+            {
+                self.nmem--;
+                self.memAddr[i] = self.memAddr[self.nmem];
+                self.memAcc[i] = self.memAcc[self.nmem];
+                self.memVal[i] = self.memVal[self.nmem];
+                self.memW[i] = self.memW[self.nmem];
+                continue;
+            }
+            i++;
+        }
     }
 
-    pub void memRecord(IrValue* addr, IrValue* val, u32 w)
+    pub void memRecord(IrValue* root, i64 acc, IrValue* val, u32 w)
     {
         if (self.nmem >= 32) self.nmem = 0;
-        self.memAddr[self.nmem] = (usize)addr;
+        self.memAddr[self.nmem] = (usize)root;
+        self.memAcc[self.nmem] = acc;
         self.memVal[self.nmem] = (usize)val;
         self.memW[self.nmem] = w;
         self.nmem++;
     }
 
-    pub IrValue* memLookup(IrValue* addr, u32 w)
+    pub IrValue* memLookup(IrValue* root, i64 acc, u32 w)
     {
         for (u32 i = 0; i < self.nmem; i++)
-            if (self.memAddr[i] == (usize)addr && self.memW[i] == w)
+            if (self.memAddr[i] == (usize)root && self.memAcc[i] == acc &&
+                self.memW[i] == w)
                 return (IrValue*)(usize)self.memVal[i];
         return null;
     }
@@ -789,6 +806,139 @@ pub str asmSymName(IrValue* v)
     return v != null ? v->name : str::empty();
 }
 
+/* allocs frame-slot size for an alloca value (elem type, ptr unwrapped) */
+pub u32 allocaSizeOf(WinEmitCtx* c, IrValue* v)
+{
+    IrType* et = v != null ? v->type : null;
+    if (et != null && et->kind == IrTypeKind::Ptr) et = et->elem;
+    u32 sz = et != null ? c->ictx->irTypeSizeOf(et) : 8;
+    if (sz == 0) sz = 8;
+    return sz;
+}
+
+/* classify an address operand into (kind, root, rawAcc) WITHOUT
+ * resolving alloca frame offsets — safe to call before regalloc when
+ * allocaSlotFor must not run yet (frameSize is still 0). The triple
+ * uniquely identifies the address: same root + same byte acc = same
+ * address, regardless of which gep chain produced it.
+ *   kind 1: root is Global/Func/StringConst → `sym+acc(%rip)`
+ *   kind 2: root is an Alloca inst        → alloca slot + acc
+ *   kind 3: root is a vreg/arg operand    → `acc(%reg)`
+ * Returns 0 when the address has no foldable root. */
+pub u32 memAddrKey(WinEmitCtx* c, IrValue* addr, IrValue** rootOut, i64* accOut)
+{
+    if (addr == null) return 0;
+    u32 guard = 0;
+    while (addr != null && addr->kind == IrValueKind::Inst && guard++ < 32)
+    {
+        IrInst* i2 = (IrInst*)addr;
+        if ((i2->opcode == IrOpcode::Bitcast || i2->opcode == IrOpcode::Trunc) &&
+            i2->nops > 0) { addr = i2->ops[0]; continue; }
+        break;
+    }
+    i64 acc = 0;
+    IrValue* root = gepFoldRoot(c, addr, &acc);
+    if (root == null) return 0;
+    if (root->kind == IrValueKind::Global ||
+        root->kind == IrValueKind::Func ||
+        root->kind == IrValueKind::StringConst)
+    { *rootOut = root; *accOut = acc; return 1; }
+    if (root->kind == IrValueKind::Inst &&
+        ((IrInst*)root)->opcode == IrOpcode::Alloca)
+    { *rootOut = root; *accOut = acc; return 2; }
+    if (isVRegOperand(root))
+    { *rootOut = root; *accOut = acc; return 3; }
+    return 0;
+}
+
+/* classify an address operand for single-insn memory-operand emission.
+ * Same keys as memAddrKey, but resolves the alloca slot so kind 2 can
+ * emit `disp(%rbp)`; kind 2's *dispOut already nets out the alloca's
+ * own frame offset. Returns 0 when the address cannot fold. */
+pub u32 memAddrFold(WinEmitCtx* c, IrValue* addr, IrValue** rootOut, i64* dispOut)
+{
+    i64 acc = 0;
+    u32 k = memAddrKey(c, addr, rootOut, &acc);
+    if (k == 0) return 0;
+    if (k == 2)
+    {
+        i32 ao = allocaOffOf(c, *rootOut);
+        if (ao < 0) ao = allocaSlotFor(c, *rootOut, allocaSizeOf(c, *rootOut));
+        if (ao < 0) return 0;
+        *dispOut = acc - (i64)ao;
+        return 2;
+    }
+    *dispOut = acc;
+    return k;
+}
+
+/* scalar class tag packed into memW/mw high bits: Float values live in
+ * xmm regs, everything else scalar in gprs — forwarding across classes
+ * would alias a gpr vreg onto an xmm consumer. 0 = int/ptr, 1 = float. */
+pub u32 memTypeTag(IrType* t)
+{
+    return (t != null && t->kind == IrTypeKind::Float) ? 1u : 0u;
+}
+
+/* may two memAddrKey roots refer to overlapping storage? Byte-range
+ * overlap is checked separately by the caller; this only decides
+ * root-object aliasing. Distinct globals/stringconsts/funcs and
+ * distinct allocas never alias; any vreg/arg root may alias anything. */
+pub bool memKeyMayAlias(u32 k1, IrValue* r1, u32 k2, IrValue* r2)
+{
+    if (r1 == r2) return true;
+    if (k1 == 3 || k2 == 3) return true;
+    if (k1 == 1 && k2 == 1) return false;
+    if (k1 == 2 && k2 == 2) return false;
+    if ((k1 == 1 && k2 == 2) || (k1 == 2 && k2 == 1)) return false;
+    return true;
+}
+
+/* emit `sym+disp` / `sym-disp` / `sym` for a RIP-relative memory operand */
+pub void emitRipSymDisp(WinEmitCtx* c, IrValue* sym, i64 disp)
+{
+    emitRipSymName(c, sym);
+    if (disp > 0) { c->emit("+"); c->emitI64(disp); }
+    else if (disp < 0) c->emitI64(disp);
+}
+
+/* resolve a kind-3 memAddrFold root to a gpr: the vreg's phys home, or
+ * a spill reload through SCRATCH_B. MUST be called before the memory
+ * instruction's mnemonic is emitted — the reload is a full instruction
+ * and cannot land mid-operand. */
+pub u8 memStageRoot(WinEmitCtx* c, IrValue* root)
+{
+    i32 rid = isVRegOperand(root) ? vmapFind(&c->vmap, root) : -1;
+    if (rid >= 0 && c->vregs[(usize)rid].phys >= 0 &&
+        c->vregs[(usize)rid].klass != 1)
+        return (u8)c->vregs[(usize)rid].phys;
+    loadToReg(c, root, regs::SCRATCH_B, 64);
+    return regs::SCRATCH_B;
+}
+
+/* emit the memory operand for a memAddrFold result:
+ * kind1 `sym+disp(%rip)` | kind2 `disp(%rbp)` | kind3 `disp(%reg)`.
+ * `preg` is the base reg for kind3 (from memStageRoot); unused else. */
+pub void emitMemOperand(WinEmitCtx* c, u32 kind, IrValue* root, i64 disp, u8 preg)
+{
+    if (kind == 1)
+    {
+        emitRipSymDisp(c, root, disp);
+        c->emit("(%rip)");
+        return;
+    }
+    if (kind == 2)
+    {
+        if (disp != 0) { c->emitI64(disp); c->emit("("); }
+        else c->emit("(");
+        c->emit("%rbp)");
+        return;
+    }
+    if (disp != 0) { c->emitI64(disp); c->emit("("); }
+    else c->emit("(");
+    c->emit(regName(preg)); c->emit(")");
+}
+
 /* RIP-relative symbol name for global/func/string address operands */
 pub void emitRipSymName(WinEmitCtx* c, IrValue* v)
 {
@@ -894,6 +1044,19 @@ pub void loadToReg(WinEmitCtx* c, IrValue* src, u8 dphys, u32 w)
                 c->emit("\tleaq "); c->emitI64(acc); c->emit("(");
                 c->emit(regName((u8)c->vregs[(usize)ra].phys)); c->emit("), ");
                 c->emit(dreg); c->emitLine("");
+                return;
+            }
+            /* spilled vreg root: reload the pointer into dreg, then add
+             * the folded offset — two insns, no scratch needed */
+            if (ra >= 0 && c->vregs[(usize)ra].slot >= 0)
+            {
+                c->emit("\tmov -"); c->emitI64((i64)spillOff(c, c->vregs[(usize)ra].slot));
+                c->emit("(%rbp), "); c->emit(dreg); c->emitLine("");
+                if (acc != 0)
+                {
+                    c->emit("\tleaq "); c->emitI64(acc); c->emit("(");
+                    c->emit(dreg); c->emit("), "); c->emit(dreg); c->emitLine("");
+                }
                 return;
             }
             /* folded gep rooted at a global/func/string: rematerialize

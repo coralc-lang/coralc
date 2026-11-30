@@ -9,11 +9,13 @@ main:                                   # @main
 	movq	%rcx, %r8
 # %bb.0:
 .LBB1_3:
+	leaq	-16(%rbp), %rdi
+	leaq	-32(%rbp), %rsi
 	testq	%r8, %r8
 	sete	%r8b
 	movzbl	%r8b, %r8d
-	leaq	-32(%rbp), %r9
-	leaq	-16(%rbp), %r11
+	movq	%rsi, %r9
+	movq	%rdi, %r11
 	testq	%r8, %r8
 	cmovne	%r11, %r9
 	movq	(%r9), %rdi

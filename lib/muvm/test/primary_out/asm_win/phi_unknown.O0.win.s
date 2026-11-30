@@ -30,6 +30,7 @@ main:                                   # @main
 	movq	%rcx, %rbx
 # %bb.0:
 .LBB5_7:
+	leaq	-32(%rbp), %r12
 	subq	$32, %rsp
 	call	mkptr
 	addq	$32, %rsp
@@ -50,7 +51,7 @@ main:                                   # @main
 	retq
 # %bb.1:
 .LBB5_8:
-	leaq	-32(%rbp), %rsi
+	movq	%r12, %rsi
 	jmp	.LBB5_10
 .Lfunc_end5:
                                         # -- End function

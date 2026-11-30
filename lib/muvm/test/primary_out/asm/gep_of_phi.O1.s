@@ -27,9 +27,8 @@ main:                                   # @main
 	movq	%rsi, %r8
 # %bb.2:
 .LBB1_6:
-	leaq	2(%r8), %r8
-	movq	$9, (%r8)
-	movq	(%r8), %rdi
+	movq	$9, 2(%r8)
+	movq	2(%r8), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

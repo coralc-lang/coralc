@@ -79,7 +79,7 @@ use:                                    # @use
 # %bb.0:
 .LBB22_23:
 	leaq	-40(%rbp), %rbx
-	movq	$21, (%rbx)
+	movq	$21, -40(%rbp)
 	movq	%rbx, %rdi
 	call	deref
 	movq	%rax, %r12

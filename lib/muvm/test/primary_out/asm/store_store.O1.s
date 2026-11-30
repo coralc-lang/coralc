@@ -29,8 +29,7 @@ ss:                                     # @ss
 	addq	%r11, %rcx
 	movq	(%rax), %rdx
 	movq	%rdx, (%rcx)
-	movq	(%rcx), %rcx
-	movq	%rcx, (%rax)
+	movq	%rdx, (%rax)
 	leaq	1(%r9), %rax
 	movq	%rax, %r9
 	jmp	.LBB1_6

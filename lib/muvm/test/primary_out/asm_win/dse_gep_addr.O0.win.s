@@ -8,11 +8,9 @@ main:                                   # @main
 	subq	$32, %rsp
 # %bb.0:
 .LBB1_3:
-	leaq	-24(%rbp), %rsi
-	leaq	-32(%rbp), %r11
-	movq	$1, (%r11)
-	movq	$2, (%rsi)
-	movq	(%rsi), %rdi
+	movq	$1, -32(%rbp)
+	movq	$2, -24(%rbp)
+	movq	-24(%rbp), %rdi
 	movl	%edi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

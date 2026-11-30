@@ -23,24 +23,20 @@ main:                                   # @main
 	subq	$128, %rsp
 # %bb.0:
 .LBB1_2:
-	leaq	-64(%rbp), %r8
-	leaq	-96(%rbp), %r9
 	leaq	-128(%rbp), %rsi
 	leaq	-160(%rbp), %rdi
-	movq	$10, (%r8)
-	leaq	-56(%rbp), %rax
-	movq	$20, (%rax)
-	movq	$1, (%r9)
-	leaq	-88(%rbp), %rax
-	movq	$2, (%rax)
+	movq	$10, -64(%rbp)
+	movq	$20, -56(%rbp)
+	movq	$1, -96(%rbp)
+	movq	$2, -88(%rbp)
 	xorl	%eax, %eax
 # %bb.1:
 .LBB1_3:
-	movq	%r8, %rbx
+	leaq	-64(%rbp), %rbx
 	movq	%rax, %r11
 	imulq	$8, %r11
 	addq	%r11, %rbx
-	movq	%r9, %r12
+	leaq	-96(%rbp), %r12
 	movq	%rax, %r11
 	imulq	$8, %r11
 	addq	%r11, %r12
@@ -55,7 +51,7 @@ main:                                   # @main
 	xorl	%eax, %eax
 # %bb.4:
 .LBB1_6:
-	movq	%r8, %rdx
+	leaq	-64(%rbp), %rdx
 	movq	%rax, %r11
 	imulq	$8, %r11
 	addq	%r11, %rdx
@@ -66,7 +62,7 @@ main:                                   # @main
 	imulq	$8, %r11
 	addq	%r11, %rbx
 	movq	%rdx, (%rbx)
-	movq	%r9, %rdx
+	leaq	-96(%rbp), %rdx
 	movq	%rax, %r11
 	imulq	$8, %r11
 	addq	%r11, %rdx
@@ -81,12 +77,9 @@ main:                                   # @main
 	jl	.LBB1_7
 # %bb.6:
 .LBB1_8:
-	leaq	-56(%rbp), %r8
-	movq	(%r8), %r8
-	leaq	-120(%rbp), %rsi
-	movq	(%rsi), %rsi
-	leaq	-152(%rbp), %rdi
-	movq	(%rdi), %rdi
+	movq	-56(%rbp), %r8
+	movq	-120(%rbp), %rsi
+	movq	-152(%rbp), %rdi
 	addq	%rsi, %r8
 	leaq	(%r8,%rdi,1), %rsi
 	movl	%esi, %eax

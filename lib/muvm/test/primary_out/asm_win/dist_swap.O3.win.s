@@ -12,18 +12,14 @@ main:                                   # @main
 	leaq	-64(%rbp), %rax
 	leaq	-96(%rbp), %rsi
 	leaq	-128(%rbp), %rdi
-	leaq	-24(%rbp), %r9
-	movq	$10, (%rax)
-	movq	$1, (%r8)
-	leaq	-56(%rbp), %rax
-	movq	$20, (%rax)
-	movq	$2, (%r9)
-	movq	$11, (%rsi)
-	leaq	-88(%rbp), %rsi
-	movq	$12, (%rsi)
-	movq	$30, (%rdi)
-	leaq	-120(%rbp), %rdi
-	movq	$40, (%rdi)
+	movq	$10, -64(%rbp)
+	movq	$1, -32(%rbp)
+	movq	$20, -56(%rbp)
+	movq	$2, -24(%rbp)
+	movq	$11, -96(%rbp)
+	movq	$12, -88(%rbp)
+	movq	$30, -128(%rbp)
+	movq	$40, -120(%rbp)
 	movl	$54, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

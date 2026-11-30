@@ -17,7 +17,6 @@ f:                                      # @f
 .LBB1_3:
 	leaq	-128(%rbp), %rdi
 	leaq	-256(%rbp), %rsi
-	leaq	-384(%rbp), %r8
 	xorl	%r9d, %r9d
 # %bb.1:
 .LBB1_4:
@@ -25,7 +24,7 @@ f:                                      # @f
 	jl	.LBB1_5
 # %bb.3:
 .LBB1_7:
-	movq	(%r8), %rax
+	movq	-384(%rbp), %rax
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp
@@ -44,7 +43,7 @@ f:                                      # @f
 	addq	%r11, %rcx
 	movq	(%rcx), %rcx
 	addq	%rcx, %rax
-	movq	%r8, %rcx
+	leaq	-384(%rbp), %rcx
 	movq	%r9, %r11
 	imulq	$8, %r11
 	addq	%r11, %rcx

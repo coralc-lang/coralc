@@ -19,9 +19,11 @@ f:                                      # @f
 	subq	$256, %rsp
 # %bb.0:
 .LBB1_3:
+	leaq	-144(%rbp), %rsi
+	leaq	-272(%rbp), %r8
 	xorl	%r9d, %r9d
-	leaq	-144(%rbp), %rax
-	leaq	-272(%rbp), %rcx
+	movq	%rsi, %rax
+	movq	%r8, %rcx
 # %bb.1:
 .LBB1_4:
 	cmpq	%rdi, %r9

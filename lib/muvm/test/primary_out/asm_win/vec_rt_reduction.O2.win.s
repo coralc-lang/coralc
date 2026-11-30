@@ -11,56 +11,40 @@ f:                                      # @f
 # %bb.0:
 .LBB1_2:
 	leaq	-136(%rbp), %rdi
-	movq	$1, (%rdi)
-	leaq	-128(%rbp), %rsi
-	movq	$2, (%rsi)
-	leaq	-120(%rbp), %rsi
-	movq	$3, (%rsi)
-	leaq	-112(%rbp), %rsi
-	movq	$4, (%rsi)
-	leaq	-104(%rbp), %rsi
-	movq	$5, (%rsi)
-	leaq	-96(%rbp), %rsi
-	movq	$6, (%rsi)
-	leaq	-88(%rbp), %rsi
-	movq	$7, (%rsi)
-	leaq	-80(%rbp), %rsi
-	movq	$8, (%rsi)
-	leaq	-72(%rbp), %rsi
-	movq	$9, (%rsi)
-	leaq	-64(%rbp), %rsi
-	movq	$10, (%rsi)
-	leaq	-56(%rbp), %rsi
-	movq	$11, (%rsi)
-	leaq	-48(%rbp), %rsi
-	movq	$12, (%rsi)
-	leaq	-40(%rbp), %rsi
-	movq	$13, (%rsi)
-	leaq	-32(%rbp), %rsi
-	movq	$14, (%rsi)
-	leaq	-24(%rbp), %rsi
-	movq	$15, (%rsi)
-	leaq	-16(%rbp), %rsi
-	movq	$16, (%rsi)
-	leaq	-128(%rbp), %rsi
-	movq	(%rsi), %rsi
+	movq	$1, -136(%rbp)
+	movq	$2, -128(%rbp)
+	movq	$3, -120(%rbp)
+	movq	$4, -112(%rbp)
+	movq	$5, -104(%rbp)
+	movq	$6, -96(%rbp)
+	movq	$7, -88(%rbp)
+	movq	$8, -80(%rbp)
+	movq	$9, -72(%rbp)
+	movq	$10, -64(%rbp)
+	movq	$11, -56(%rbp)
+	movq	$12, -48(%rbp)
+	movq	$13, -40(%rbp)
+	movq	$14, -32(%rbp)
+	movq	$15, -24(%rbp)
+	movq	$16, -16(%rbp)
+	movq	-128(%rbp), %rsi
 	leaq	1(%rsi), %r9
-	leaq	-64(%rbp), %rsi
-	movups	(%rsi), %xmm0
+	leaq	-64(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %r8
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rsi
 	addq	$3, %r9
 	leaq	4(%r9), %rcx
-	leaq	-48(%rbp), %r9
-	movups	(%r9), %xmm0
+	leaq	-48(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rax
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %r9
 	addq	$5, %rcx
 	leaq	6(%rcx), %rbx
-	leaq	-32(%rbp), %rcx
-	movups	(%rcx), %xmm0
+	leaq	-32(%rbp), %r11
+	movups	(%r11), %xmm0
 	movq	%xmm0, %rdx
 	pshufd	$0x4E, %xmm0, %xmm15
 	movq	%xmm15, %rcx
@@ -73,8 +57,7 @@ f:                                      # @f
 	addq	%r9, %rbx
 	leaq	(%rbx,%rdx,1), %rsi
 	addq	%rcx, %rsi
-	leaq	-16(%rbp), %rdi
-	movq	(%rdi), %rdi
+	movq	-16(%rbp), %rdi
 	addq	%rdi, %rsi
 	movq	%rsi, %rax
 	movdqa	0(%rsp), %xmm15

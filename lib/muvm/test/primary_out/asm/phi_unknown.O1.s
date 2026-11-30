@@ -46,11 +46,12 @@ main:                                   # @main
 	movq	%rdi, %rbx
 # %bb.0:
 .LBB5_7:
+	leaq	-32(%rbp), %r12
 	call	mkptr
 	movq	%rax, %rdi
 	testq	%rbx, %rbx
 	jne	.LBB5_9
-	leaq	-32(%rbp), %rsi
+	movq	%r12, %rsi
 	jmp	.LBB5_10
 # %bb.1:
 .LBB5_9:

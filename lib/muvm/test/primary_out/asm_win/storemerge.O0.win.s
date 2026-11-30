@@ -6,12 +6,8 @@ merge:                                  # @merge
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB2_4:
-	leaq	arr(%rip), %r11
-	movq	%r11, %rsi
-	movl	$286331153, (%rsi)
-	leaq	arr(%rip), %r11
-	leaq	4(%r11), %rsi
-	movl	$572662306, (%rsi)
+	movl	$286331153, arr(%rip)
+	movl	$572662306, arr+4(%rip)
 	movq	%rdi, %rax
 	retq
 .Lfunc_end2:
@@ -25,13 +21,9 @@ merge:                                  # @merge
 split:                                  # @split
 # %bb.0:
 .LBB14_16:
-	leaq	arr(%rip), %r11
-	leaq	8(%r11), %rdi
-	movl	$858993459, (%rdi)
-	leaq	arr(%rip), %r11
-	leaq	12(%r11), %rdi
-	movl	(%rdi), %esi
-	movl	$1145324612, (%rdi)
+	movl	$858993459, arr+8(%rip)
+	movl	arr+12(%rip), %esi
+	movl	$1145324612, arr+12(%rip)
 	movq	%rsi, %rax
 	retq
 .Lfunc_end14:
@@ -46,12 +38,8 @@ gap:                                    # @gap
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB28_30:
-	leaq	arr(%rip), %r11
-	movq	%r11, %rsi
-	movl	$1, (%rsi)
-	leaq	arr(%rip), %r11
-	leaq	8(%r11), %rsi
-	movl	$2, (%rsi)
+	movl	$1, arr(%rip)
+	movl	$2, arr+8(%rip)
 	movq	%rdi, %rax
 	retq
 .Lfunc_end28:
@@ -67,12 +55,8 @@ dyn:                                    # @dyn
 	movq	%rdx, %rsi
 # %bb.0:
 .LBB38_41:
-	leaq	arr(%rip), %r11
-	movq	%r11, %r8
-	movl	%esi, (%r8)
-	leaq	arr(%rip), %r11
-	leaq	4(%r11), %rsi
-	movl	%edi, (%rsi)
+	movl	%esi, arr(%rip)
+	movl	%edi, arr+4(%rip)
 	movq	%rdi, %rax
 	retq
 .Lfunc_end38:
@@ -87,12 +71,8 @@ rev:                                    # @rev
 	movq	%rcx, %rdi
 # %bb.0:
 .LBB49_51:
-	leaq	arr(%rip), %r11
-	leaq	4(%r11), %rsi
-	movl	$2863311530, (%rsi)
-	leaq	arr(%rip), %r11
-	movq	%r11, %rsi
-	movl	$3149642683, (%rsi)
+	movl	$2863311530, arr+4(%rip)
+	movl	$3149642683, arr(%rip)
 	movq	%rdi, %rax
 	retq
 .Lfunc_end49:

@@ -15,11 +15,8 @@ main:                                   # @main
 	subq	$32, %rsp
 # %bb.0:
 .LBB1_2:
-	movq	-0(%rbp), %r11
-	leaq	17(%r11), %rsi
-	movq	$42, (%rsi)
-	movq	-0(%rbp), %r11
-	movq	(%r11), %rax
+	movq	$42, -15(%rbp)
+	movq	-32(%rbp), %rax
 	movq	$9094988921128908188, %r10
 	movq	%r10, %xmm15
 	ucomisd	%xmm15, %xmm0

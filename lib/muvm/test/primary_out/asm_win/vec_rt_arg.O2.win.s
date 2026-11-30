@@ -12,41 +12,26 @@ f:                                      # @f
 .LBB1_3:
 	leaq	-128(%rbp), %rsi
 	leaq	-256(%rbp), %rdi
-	movq	%r8, (%rsi)
-	leaq	-120(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-112(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-104(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-96(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-88(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-80(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-72(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-64(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-56(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-48(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-40(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-32(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-24(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-16(%rbp), %r9
-	movq	%r8, (%r9)
-	leaq	-8(%rbp), %r9
-	movq	%r8, (%r9)
-	imulq	$3, %r8
-	movq	%r8, (%rdi)
-	leaq	-120(%rbp), %r9
-	movups	(%r9), %xmm1
+	movq	%r8, -128(%rbp)
+	movq	%r8, -120(%rbp)
+	movq	%r8, -112(%rbp)
+	movq	%r8, -104(%rbp)
+	movq	%r8, -96(%rbp)
+	movq	%r8, -88(%rbp)
+	movq	%r8, -80(%rbp)
+	movq	%r8, -72(%rbp)
+	movq	%r8, -64(%rbp)
+	movq	%r8, -56(%rbp)
+	movq	%r8, -48(%rbp)
+	movq	%r8, -40(%rbp)
+	movq	%r8, -32(%rbp)
+	movq	%r8, -24(%rbp)
+	movq	%r8, -16(%rbp)
+	movq	%r8, -8(%rbp)
+	leaq	(%r8,%r8,2), %r9
+	movq	%r9, -256(%rbp)
+	leaq	-120(%rbp), %r11
+	movups	(%r11), %xmm1
 	movq	$3, %r10
 	movq	%r10, %xmm0
 	punpcklqdq	%xmm0, %xmm0
@@ -63,10 +48,10 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -408(%rbp)
 	movups	-416(%rbp), %xmm2
-	leaq	-248(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-104(%rbp), %r9
-	movups	(%r9), %xmm1
+	leaq	-248(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-104(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm1, %xmm15
 	movups	%xmm15, -640(%rbp)
 	movaps	%xmm0, %xmm15
@@ -80,10 +65,10 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -600(%rbp)
 	movups	-608(%rbp), %xmm2
-	leaq	-232(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-88(%rbp), %r9
-	movups	(%r9), %xmm1
+	leaq	-232(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-88(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm1, %xmm15
 	movups	%xmm15, -832(%rbp)
 	movaps	%xmm0, %xmm15
@@ -97,10 +82,10 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -792(%rbp)
 	movups	-800(%rbp), %xmm2
-	leaq	-216(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-72(%rbp), %r9
-	movups	(%r9), %xmm1
+	leaq	-216(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-72(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm1, %xmm15
 	movups	%xmm15, -1024(%rbp)
 	movaps	%xmm0, %xmm15
@@ -114,10 +99,10 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -984(%rbp)
 	movups	-992(%rbp), %xmm2
-	leaq	-200(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-56(%rbp), %r9
-	movups	(%r9), %xmm1
+	leaq	-200(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-56(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm1, %xmm15
 	movups	%xmm15, -1216(%rbp)
 	movaps	%xmm0, %xmm15
@@ -131,10 +116,10 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -1176(%rbp)
 	movups	-1184(%rbp), %xmm2
-	leaq	-184(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-40(%rbp), %r9
-	movups	(%r9), %xmm1
+	leaq	-184(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-40(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm1, %xmm15
 	movups	%xmm15, -1408(%rbp)
 	movaps	%xmm0, %xmm15
@@ -148,10 +133,10 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -1368(%rbp)
 	movups	-1376(%rbp), %xmm2
-	leaq	-168(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-24(%rbp), %r9
-	movups	(%r9), %xmm1
+	leaq	-168(%rbp), %r11
+	movups	%xmm2, (%r11)
+	leaq	-24(%rbp), %r11
+	movups	(%r11), %xmm1
 	movaps	%xmm1, %xmm15
 	movups	%xmm15, -1600(%rbp)
 	movaps	%xmm0, %xmm15
@@ -165,14 +150,12 @@ f:                                      # @f
 	imulq	%r11, %r10
 	movq	%r10, -1560(%rbp)
 	movups	-1568(%rbp), %xmm2
-	leaq	-152(%rbp), %r9
-	movups	%xmm2, (%r9)
-	leaq	-8(%rbp), %rsi
-	movq	(%rsi), %rsi
-	imulq	$3, %rsi
-	leaq	-136(%rbp), %rdi
-	movq	%rsi, (%rdi)
-	leaq	(%r8,%rsi,1), %rax
+	leaq	-152(%rbp), %r11
+	movups	%xmm2, (%r11)
+	movq	-8(%rbp), %r8
+	imulq	$3, %r8
+	movq	%r8, -136(%rbp)
+	leaq	(%r9,%r8,1), %rax
 	movdqa	0(%rsp), %xmm15
 	movq	%rbp, %rsp
 	popq	%rbp

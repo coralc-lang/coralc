@@ -10,13 +10,10 @@ lc_invariant:                           # @lc_invariant
 # %bb.0:
 .LBB1_3:
 	leaq	-32(%rbp), %r9
-	movq	$30, (%r9)
-	leaq	-24(%rbp), %rax
-	movq	$40, (%rax)
-	leaq	-16(%rbp), %rax
-	movq	$50, (%rax)
-	leaq	-8(%rbp), %r9
-	movq	$60, (%r9)
+	movq	$30, -32(%rbp)
+	movq	$40, -24(%rbp)
+	movq	$50, -16(%rbp)
+	movq	$60, -8(%rbp)
 	xorl	%r8d, %r8d
 	xorl	%esi, %esi
 # %bb.1:
