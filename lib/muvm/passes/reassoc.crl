@@ -1,0 +1,405 @@
+#[[no_drop_all]]
+// Reassociation for integer add/sub trees — the muvm subset of LLVM's
+// Reassociate pass. Flattens a tree of Add/Sub into a signed multiset
+// of leaf values plus a constant, merges like terms (a leaf used k
+// times becomes leaf*k via Mul), folds all constants into one, and
+// rebuilds left-leaning only when the result is strictly fewer
+// instructions than the collected tree. Wrap arithmetic makes this
+// always semantics-preserving; add/sub/mul cannot trap.
+//
+// This is what collapses generated straight-line code like
+// bigfn_lin: 40 chains of `v = v + 1` (110 deep) feeding a sum tree
+// become `mul seed, 40` + one constant add — LLVM -O2/-O3 produces
+// `ret i32 (seed*40 + C)` for the same input.
+//
+// Idempotent by construction: after a rewrite the new tree's cost
+// equals the recomputed cost, so the strict-less-than profitability
+// check refuses to fire again (fixpoint-safe).
+
+import muvm::passes::common { gVerbose };
+import muvm::irOps { IrOpcode };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind };
+import std::mman { alloc, dealloc, copy };
+import std::ios { eprintln };
+
+const u32 MAX_COLLECT = 512;   // abort flattening past this many tree insts
+const u32 MAX_LEAVES  = 256;   // abort past this many distinct leaves
+
+usize reassocHashPtr(usize p)
+{
+    u64 h = (u64)p * 11400714819323198485ull;
+    return (usize)(h >> 32);
+}
+
+// signed leaf multiset: open-addressed IrValue* -> net count
+struct ReassocLeafMap
+{
+    IrValue** keys;
+    i64* counts;
+    u32 cap;
+    u32 n;
+
+    void init(u32 cap_)
+    {
+        self.cap = cap_;
+        self.n = 0;
+        self.keys = alloc<IrValue*>((usize)cap_);
+        self.counts = alloc<i64>((usize)cap_);
+        u32 i = 0;
+        while (i < cap_) { self.keys[i] = null; self.counts[i] = 0; i++; }
+    }
+
+    void deinit()
+    {
+        if (self.keys != null) dealloc<IrValue*>(self.keys);
+        if (self.counts != null) dealloc<i64>(self.counts);
+    }
+
+    // add `delta` (+1/-1) to leaf v's net count
+    void add(IrValue* v, i64 delta)
+    {
+        if (v == null) return;
+        usize i = reassocHashPtr((usize)v) & (usize)(self.cap - 1);
+        while (self.keys[i] != null && self.keys[i] != v)
+            i = (i + 1) & (usize)(self.cap - 1);
+        if (self.keys[i] == null) { self.keys[i] = v; self.counts[i] = 0; self.n++; }
+        self.counts[i] += delta;
+    }
+}
+
+// visited set for tree insts (DAG dedup — a shared subtree is only
+// flattened once; later uses become an opaque leaf)
+struct ReassocVisited
+{
+    usize* slots;   // inst pointer as usize, 0 = empty
+    u32 cap;
+
+    void init(u32 cap_)
+    {
+        self.cap = cap_;
+        self.slots = alloc<usize>((usize)cap_);
+        u32 i = 0;
+        while (i < cap_) { self.slots[i] = 0; i++; }
+    }
+
+    void deinit() { if (self.slots != null) dealloc<usize>(self.slots); }
+
+    // returns true if newly inserted, false if already present
+    bool insert(usize p)
+    {
+        usize i = reassocHashPtr(p) & (usize)(self.cap - 1);
+        while (self.slots[i] != 0 && self.slots[i] != p)
+            i = (i + 1) & (usize)(self.cap - 1);
+        if (self.slots[i] == p) return false;
+        self.slots[i] = p;
+        return true;
+    }
+
+    bool contains(usize p)
+    {
+        usize i = reassocHashPtr(p) & (usize)(self.cap - 1);
+        while (self.slots[i] != 0)
+        {
+            if (self.slots[i] == p) return true;
+            i = (i + 1) & (usize)(self.cap - 1);
+        }
+        return false;
+    }
+}
+
+pub struct ReassocPass
+{
+    IrContext* ctx;
+    u64 rewrites;
+    // add/sub insts already consumed by a successful rewrite — they may
+    // be dead now but their IrValues are still referenced as leaves by
+    // the rebuilt tree, so they must never be rewritten (and killed)
+    ReassocVisited consumed;
+
+    ReassocPass new(IrContext* ctx)
+    {
+        return ReassocPass { .ctx = ctx, .rewrites = 0,
+                             .consumed = ReassocVisited { null, 0 } };
+    }
+
+    bool isAddSub(IrInst* inst)
+    {
+        return inst->opcode == IrOpcode::Add || inst->opcode == IrOpcode::Sub;
+    }
+
+    bool isIntScalar(IrInst* inst)
+    {
+        IrType* t = inst->base.type;
+        return t != null && t->kind == IrTypeKind::Int;
+    }
+
+    // collect leaves of the add/sub tree rooted at `v` with sign `sgn`
+    // (+1/-1). Constants accumulate into constAcc; everything else goes
+    // into the leaf map. Returns false when a cap is hit (caller aborts).
+    bool collect(IrValue* v, i64 sgn, ReassocLeafMap* lm,
+                 ReassocVisited* vis, u64* constAcc, u32* nTree, u32* nLeaves)
+    {
+        if (v == null) return false;
+        if (v->kind == IrValueKind::ConstInt)
+        {
+            // two's-complement negate: -c == ~c + 1 == 0 - c bitwise
+            u64 c = v->valData;
+            if (sgn < 0) c = (u64)(0u - c);
+            *constAcc = *constAcc + c;   // wraps — correct mod 2^64
+            return true;
+        }
+        if (v->kind == IrValueKind::Inst)
+        {
+            IrInst* d = (IrInst*)v;
+            if (self.isAddSub(d) && self.isIntScalar(d))
+            {
+                if (!vis->insert((usize)d))
+                {
+                    // shared subtree already flattened once — treat the
+                    // inst itself as an opaque leaf value
+                    lm->add(v, sgn);
+                    return true;
+                }
+                (*nTree)++;
+                if (*nTree > MAX_COLLECT) return false;
+                if (d->nops >= 2)
+                {
+                    if (!self.collect(d->ops[0], sgn, lm, vis, constAcc, nTree, nLeaves))
+                        return false;
+                    i64 rs = d->opcode == IrOpcode::Sub ? -sgn : sgn;
+                    if (!self.collect(d->ops[1], rs, lm, vis, constAcc, nTree, nLeaves))
+                        return false;
+                }
+                return true;
+            }
+        }
+        lm->add(v, sgn);
+        (*nLeaves)++;
+        return *nLeaves <= MAX_LEAVES;
+    }
+
+    // number of insts the rebuild will emit: one Mul per |count|>1
+    // term, one Add/Sub per term after the accumulator seed
+    u32 rebuildCost(ReassocLeafMap* lm, bool hasConst)
+    {
+        u32 muls = 0;
+        u32 adds = 0;
+        bool first = true;
+        for (u32 i = 0; i < lm->cap; i++)
+        {
+            if (lm->keys[i] == null) continue;
+            i64 c = lm->counts[i];
+            if (c == 0) continue;
+            if (c > 1 || c < -1) muls++;
+            if (hasConst || !first) adds++;
+            first = false;
+        }
+        return muls + adds;
+    }
+
+    // try to rewrite the add/sub tree rooted at `root`. Returns true
+    // when the root was replaced.
+    bool tryRewrite(IrInst* root)
+    {
+        if (root == null || root->parent == null) return false;
+        if (!self.isAddSub(root) || !self.isIntScalar(root)) return false;
+        if (root->nops < 2) return false;
+
+        ReassocLeafMap lm;
+        lm.init(2048);
+        ReassocVisited vis;
+        vis.init(4096);
+        u64 constAcc = 0;
+        u32 nTree = 0;
+        u32 nLeaves = 0;
+
+        bool ok = self.collect(&root->base, 1, &lm, &vis, &constAcc, &nTree, &nLeaves);
+        if (!ok || nTree < 2)
+        {
+            lm.deinit();
+            vis.deinit();
+            return false;
+        }
+
+        // count nonzero terms
+        u32 nTerms = 0;
+        for (u32 i = 0; i < lm.cap; i++)
+            if (lm.keys[i] != null && lm.counts[i] != 0) nTerms++;
+
+        bool hasConst = constAcc != 0 || nTerms == 0;
+        u32 newCost = self.rebuildCost(&lm, hasConst);
+        // oldCost = collected add/sub insts; they may have other users
+        // so this can overestimate savings — strict-less keeps it safe
+        // in the common case and adce collects the truly dead ones.
+        if (newCost >= nTree)
+        {
+            lm.deinit();
+            vis.deinit();
+            return false;
+        }
+
+        // rebuild: acc = const (or first term), then fold terms in
+        IrType* ty = root->base.type;
+        IrBlock* bb = root->parent;
+        IrValue* acc = null;
+        u32 width = 64;
+        if (ty != null) width = (u32)(self.ctx->irTypeSizeOf(ty) * 8);
+        u64 mask = 0xFFFFFFFFFFFFFFFFull;
+        if (width < 64) mask = (((u64)1 << (u64)width) - (u64)1);
+        u64 cval = constAcc & mask;
+
+        if (hasConst)
+        {
+            acc = self.ctx->constInt(ty, cval);
+        }
+
+        // emit terms in ascending pointer order (stable shape)
+        IrValue** termVals = alloc<IrValue*>((usize)nTerms);
+        i64* termCounts = alloc<i64>((usize)nTerms);
+        u32 nt = 0;
+        for (u32 i = 0; i < lm.cap; i++)
+        {
+            if (lm.keys[i] == null || lm.counts[i] == 0) continue;
+            termVals[nt] = lm.keys[i];
+            termCounts[nt] = lm.counts[i];
+            nt++;
+        }
+        // insertion sort by pointer
+        for (u32 i = 1; i < nt; i++)
+        {
+            IrValue* tv = termVals[i];
+            i64 tc = termCounts[i];
+            u32 j = i;
+            while (j > 0 && (usize)termVals[j - 1] > (usize)tv)
+            {
+                termVals[j] = termVals[j - 1];
+                termCounts[j] = termCounts[j - 1];
+                j--;
+            }
+            termVals[j] = tv;
+            termCounts[j] = tc;
+        }
+
+        for (u32 ti = 0; ti < nt; ti++)
+        {
+            IrValue* leaf = termVals[ti];
+            i64 cnt = termCounts[ti];
+            bool neg = cnt < 0;
+            u64 ac = neg ? (u64)(-cnt) : (u64)cnt;
+            IrValue* tv = leaf;
+            if (ac > 1)
+            {
+                IrValue* cv = self.ctx->constInt(ty, ac & mask);
+                IrValue*[2] mops = { leaf, cv };
+                IrInst* mul = self.ctx->createInst(IrOpcode::Mul, ty, mops, 2, 0, 0);
+                leaf->addUser(mul);
+                cv->addUser(mul);
+                bb->insertBefore(mul, root);
+                tv = &mul->base;
+            }
+            if (gVerbose) eprintln("reassoc emit: leaf kind={} id={} cnt={}", (u32)leaf->kind, leaf->id, (i64)cnt);
+            IrOpcode op;
+            IrValue*[2] aops = { null, null };
+            if (acc == null)
+            {
+                // first term becomes the accumulator — for a negated
+                // first term emit sub(const0, tv) to keep it simple
+                if (neg)
+                {
+                    IrValue* z = self.ctx->constInt(ty, 0);
+                    aops[0] = z; aops[1] = tv; op = IrOpcode::Sub;
+                    IrInst* ni = self.ctx->createInst(op, ty, aops, 2, 0, 0);
+                    z->addUser(ni);
+                    tv->addUser(ni);
+                    bb->insertBefore(ni, root);
+                    acc = &ni->base;
+                }
+                else
+                {
+                    acc = tv;
+                }
+                continue;
+            }
+            if (neg) { op = IrOpcode::Sub; aops[0] = acc; aops[1] = tv; }
+            else     { op = IrOpcode::Add; aops[0] = acc; aops[1] = tv; }
+            IrInst* ni = self.ctx->createInst(op, ty, aops, 2, 0, 0);
+            acc->addUser(ni);
+            tv->addUser(ni);
+            bb->insertBefore(ni, root);
+            acc = &ni->base;
+        }
+
+        dealloc<IrValue*>(termVals);
+        dealloc<i64>(termCounts);
+        lm.deinit();
+        // consume every tree inst so later candidates can't rewrite
+        // (and kill) values the new tree still references
+        for (u32 i = 0; i < vis.cap; i++)
+            if (vis.slots[i] != 0) self.consumed.insert(vis.slots[i]);
+        vis.deinit();
+
+        if (acc == null) acc = self.ctx->constInt(ty, 0);
+        root->base.replaceAllUses(acc);
+        root->kill();
+        self.rewrites++;
+        if (gVerbose) eprintln("reassoc: rewrote add/sub tree ({} insts collected)", nTree);
+        return true;
+    }
+
+    bool run(IrFunc* func)
+    {
+        if (func == null) return false;
+        // collect candidates first — rewriting mutates the inst list
+        IrInst** cands = null;
+        u32 nc = 0;
+        u32 cap = 0;
+        for (u32 bi = 0; bi < func->nblocks; bi++)
+        {
+            IrBlock* bb = func->blocks[bi];
+            if (bb == null) continue;
+            for (u32 ii = 0; ii < bb->ninsts; ii++)
+            {
+                IrInst* inst = bb->insts[ii];
+                if (inst == null) continue;
+                if (!self.isAddSub(inst) || !self.isIntScalar(inst)) continue;
+                if (nc >= cap)
+                {
+                    u32 nc2 = cap ? cap * 2 : 64;
+                    IrInst** nv = alloc<IrInst*>((usize)nc2);
+                    if (cands != null)
+                    {
+                        copy<IrInst*>(nv, cands, (usize)nc);
+                        dealloc<IrInst*>(cands);
+                    }
+                    cands = nv;
+                    cap = nc2;
+                }
+                cands[nc++] = inst;
+            }
+        }
+        // consumed must hold every tree inst across all rewrites —
+        // size it to the candidate count (pow2, load factor <= 1/2)
+        u32 ccap = 64;
+        while (ccap < nc * 2) ccap *= 2;
+        self.consumed.init(ccap);
+        bool changed = false;
+        for (u32 i = 0; i < nc; i++)
+        {
+            IrInst* inst = cands[i];
+            if (inst == null || inst->parent == null) continue;
+            if (self.consumed.contains((usize)inst)) continue;
+            if (self.tryRewrite(inst)) changed = true;
+        }
+        self.consumed.deinit();
+        if (cands != null) dealloc<IrInst*>(cands);
+        return changed;
+    }
+}
+
+pub bool muvmPassReassoc(IrFunc* func, rawptr userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    ReassocPass pass = ReassocPass::new(ctx);
+    return pass.run(func);
+}
