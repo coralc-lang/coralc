@@ -9,14 +9,18 @@
 // all loop-invariant into the preheader — safe speculatable opcodes
 // only (pure arithmetic/compare/bitmanip/vector/gep; no div, no memory).
 //
-// This version does not hoist loads (needs alias info to prove no
-// intervening store in the loop writes the slot).
+// Loads hoist too when the address provably can't trap (alloca/global
+// root through gep/bitcast) and the shared points-to analysis proves no
+// may-write in the loop can reach it — same rule LLVM LICM applies to
+// invariant loads in read-only loops.
 
 import muvm::passes::common { gVerbose, PtrIndex };
 import std::ios { eprintln };
 import muvm::passes::loop_detect { IrLoop, irLoopDetectNatural, irLoopDestroy, gVerboseLoop };
 import muvm::irOps { IrOpcode, irOpcodeIsTerminator, irOpcodeStr };
-import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind };
+import muvm::irMetadata { callMayWriteMemory };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, FunctionAnalysisCache };
+import muvm::passes::alias_analysis { AliasAnalysis };
 import std::mman { alloc, dealloc };
 
 pub struct LicmPass
@@ -24,14 +28,135 @@ pub struct LicmPass
     IrContext* ctx;
     PtrIndex bidx;
     u64 hoisted;
+    // Load hoisting support: loads move to the preheader only when the
+    // address provably can't trap (alloca/global root) and no loop
+    // may-write can alias it — the alias query is the shared
+    // points-to analysis, resolved lazily per loop that needs it.
+    AliasAnalysis aa;
+    bool aaReady;
+    bool ownAA;
+    bool loopMayWrite;
+    IrFunc* curFunc;
 
     LicmPass new(IrContext* ctx)
     {
         return LicmPass {
             .ctx = ctx,
             .bidx = PtrIndex::new(),
-            .hoisted = 0
+            .hoisted = 0,
+            .aa = AliasAnalysis::new(ctx),
+            .aaReady = false,
+            .ownAA = false,
+            .loopMayWrite = false,
+            .curFunc = null
         };
+    }
+
+    void ensureAA()
+    {
+        if (self.aaReady || self.curFunc == null) return;
+        FunctionAnalysisCache* cache = self.ctx->getOrCreateAnalysisCache(self.curFunc);
+        AliasAnalysis* cached = (AliasAnalysis*)cache->aliasAnalysis;
+        if (cached != null && cache->generation == self.ctx->analysisGeneration)
+        {
+            self.aa = *cached;
+        }
+        else
+        {
+            self.aa.analyze(self.curFunc);
+            self.ownAA = true;
+        }
+        self.aaReady = true;
+    }
+
+    void releaseAA()
+    {
+        if (self.ownAA) self.aa.deinit();
+        self.aaReady = false;
+        self.ownAA = false;
+    }
+
+    // Insts that can write memory (or have unknown memory effects).
+    // Calls defer to the callee's inferred memory attributes.
+    bool licmMayWrite(IrInst* inst)
+    {
+        switch (inst->opcode)
+        {
+            IrOpcode::Store | IrOpcode::AtomicStore |
+            IrOpcode::AtomicRmw | IrOpcode::AtomicCmpXchg |
+            IrOpcode::InlineAsm | IrOpcode::GcWriteBarrier |
+            IrOpcode::LandingPad => { return true; },
+            IrOpcode::Call => { return callMayWriteMemory(inst); },
+            else => { return false; }
+        }
+    }
+
+    // Hoisting a load to the preheader makes it execute even on paths
+    // where the loop body wouldn't — only safe when the address
+    // provably names valid memory: an alloca slot or a global,
+    // reached through gep/bitcast chains only.
+    bool specSafeAddr(IrValue* v)
+    {
+        u32 d = 0;
+        while (v != null && d < 64)
+        {
+            if (v->kind == IrValueKind::Global) return true;
+            if (v->kind != IrValueKind::Inst) return false;
+            IrInst* ii = (IrInst*)v;
+            if (ii->opcode == IrOpcode::Alloca) return true;
+            if (ii->opcode == IrOpcode::Gep || ii->opcode == IrOpcode::Bitcast)
+            {
+                if (ii->nops < 1) return false;
+                v = ii->ops[0];
+                d++;
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    // Can this loop load move to the preheader? Requires an invariant,
+    // speculation-safe address and — when the loop contains any
+    // may-write — proof via points-to analysis that no writer in the
+    // loop can reach the loaded location.
+    bool loadHoistOk(IrInst* load, IrLoop* lp, bool* inLoop, u32 nfn)
+    {
+        if (load->nops < 1 || load->ops[0] == null) return false;
+        IrValue* addr = load->ops[0];
+        if (!self.specSafeAddr(addr)) return false;
+        // address must be loop-invariant (same rule as other insts)
+        if (addr->kind == IrValueKind::Inst)
+        {
+            IrInst* def = (IrInst*)addr;
+            IrBlock* parent = def->parent;
+            if (parent != null)
+            {
+                u32 pi = self.blockIndex(self.curFunc, parent);
+                if (pi < nfn && inLoop[pi]) return false;
+            }
+        }
+        if (!self.loopMayWrite) return true;
+        self.ensureAA();
+        if (!self.aaReady) return false;
+        for (u32 bi = 0; bi < lp->nblocks; bi++)
+        {
+            IrBlock* blk = lp->blocks[bi];
+            for (u32 ii = 0; ii < blk->ninsts; ii++)
+            {
+                IrInst* w = blk->insts[ii];
+                if (w == null || w == load || !self.licmMayWrite(w)) continue;
+                if (w->opcode == IrOpcode::Call)
+                {
+                    if (self.aa.mayCallClobber(w, addr)) return false;
+                    continue;
+                }
+                // store-like writers: ops[1] is the address
+                if (w->nops < 2 || w->ops[1] == null) return false;
+                if (!self.aa.isNoAlias(addr, w->ops[1])) return false;
+            }
+        }
+        return true;
     }
 
     u32 blockIndex(IrFunc* func, IrBlock* bb)
@@ -97,6 +222,7 @@ pub struct LicmPass
     bool run(IrFunc* func)
     {
         if (func == null) return false;
+        self.curFunc = func;
         if (gVerbose) eprintln("licm: begin func={} nblocks={}", func->base.name, func->nblocks);
         if (gVerbose) gVerboseLoop = true;
         IrLoop** loops = irLoopDetectNatural(func);
@@ -144,6 +270,24 @@ pub struct LicmPass
                 continue;
             }
 
+            // Does the loop contain any may-write? Load hoisting needs
+            // it to decide whether the alias query is required at all.
+            self.loopMayWrite = false;
+            for (u32 bi = 0; bi < lp->nblocks; bi++)
+            {
+                IrBlock* blk = lp->blocks[bi];
+                for (u32 ii = 0; ii < blk->ninsts; ii++)
+                {
+                    IrInst* inst = blk->insts[ii];
+                    if (inst != null && self.licmMayWrite(inst))
+                    {
+                        self.loopMayWrite = true;
+                        break;
+                    }
+                }
+                if (self.loopMayWrite) break;
+            }
+
             // First pass: figure out whether there is anything to hoist.
             // Create the preheader only when there is at least one safe,
             // loop-invariant instruction — otherwise the pass is a no-op
@@ -156,7 +300,8 @@ pub struct LicmPass
                 {
                     IrInst* inst = blk->insts[ii];
                     if (inst == null) continue;
-                    if (!self.opcodeSpeculatable(inst->opcode)) continue;
+                    bool isLoad = inst->opcode == IrOpcode::Load;
+                    if (!isLoad && !self.opcodeSpeculatable(inst->opcode)) continue;
                     bool ok = true;
                     for (u32 oj = 0; oj < inst->nops; oj++)
                     {
@@ -168,7 +313,8 @@ pub struct LicmPass
                         u32 piIdx = self.blockIndex(func, parent);
                         if (piIdx < nfn && inLoop[piIdx]) { ok = false; break; }
                     }
-                    if (ok) { anyHoist = true; break; }
+                    if (ok && (!isLoad || self.loadHoistOk(inst, lp, inLoop, nfn)))
+                    { anyHoist = true; break; }
                 }
                 if (anyHoist) break;
             }
@@ -235,7 +381,8 @@ pub struct LicmPass
                     {
                         IrInst* inst = blk->insts[ii];
                         if (inst == null) continue;
-                        if (!self.opcodeSpeculatable(inst->opcode)) continue;
+                        bool isLoad = inst->opcode == IrOpcode::Load;
+                        if (!isLoad && !self.opcodeSpeculatable(inst->opcode)) continue;
                         // operand defined in the loop (directly by another inst in
                         // the loop) blocks hoisting this round — the fixpoint will
                         // get it next round once that inst moves out
@@ -251,6 +398,7 @@ pub struct LicmPass
                             if (piIdx < nfn && inLoop[piIdx]) { ok = false; break; }
                         }
                         if (!ok) continue;
+                        if (isLoad && !self.loadHoistOk(inst, lp, inLoop, nfn)) continue;
                         if (gVerbose) eprintln("licm: hoist inst id={} op={} out of loop header={}", inst->base.id, irOpcodeStr(inst->opcode), header->base.name);
                         inst->detach();
                         pre->insertBefore(inst, brTerm);
@@ -268,6 +416,8 @@ pub struct LicmPass
         }
 
         irLoopDestroy(loops);
+        self.releaseAA();
+        self.curFunc = null;
         self.bidx.deinit();
         return changedAny;
     }

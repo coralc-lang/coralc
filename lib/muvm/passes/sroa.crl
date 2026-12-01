@@ -1,15 +1,254 @@
 #[[no_drop_all]]
-import muvm::irtypes { IrFunc, IrBlock, IrInst, IrValue };
+import muvm::irtypes { IrFunc, IrBlock, IrInst, IrValue, IrType, IrTypeKind, IrContext, IrValueKind };
 import muvm::irOps { IrOpcode };
-import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeDominates, irDomtreeFree };
+import muvm::passes::simplifycfg { muvmRemoveUnreachableBlocks };
+import muvm::passes::dce { muvmPassAdce };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeDominates, irDomtreeFree, irDomtreeIdom };
+import std::mman { alloc, dealloc };
+
+// Scalar replacement of aggregates, array form: an `alloca array T N`
+// whose every use is a gep with a constant element index feeding only
+// loads/stores is split into N `alloca T` slots, one per touched
+// index. mem2reg (which runs earlier in the pipeline but is re-run by
+// the fixpoint) then promotes each scalar slot to SSA, so fully
+// unrolled constant-index code collapses to plain values.
+//
+// Only first-class element types are handled — the element alloca must
+// produce the same ptr-typed value a gep would have.
+
+struct SroaArrayAccess
+{
+    IrInst* gep;       // gep(allocation, constIdx)
+    u32 index;
+}
+
+bool sroaArrayElemOk(IrType* elem)
+{
+    return elem != null &&
+        (elem->kind == IrTypeKind::Int ||
+         elem->kind == IrTypeKind::Float ||
+         elem->kind == IrTypeKind::Ptr);
+}
+
+// Collect the constant-index accesses of `alloca`. Returns false when
+// any use is not a const-index gep feeding only load/store addresses —
+// the alloca must then stay whole.
+bool sroaArrayCollect(IrInst* alloca, IrDomTree* dt,
+                      SroaArrayAccess** out, u32* outN)
+{
+    IrType* arrTy = alloca->base.type;
+    if (arrTy == null || arrTy->kind != IrTypeKind::Array) return false;
+    u32 count = arrTy->count;
+    if (count == 0 || count > 64) return false;
+    if (!sroaArrayElemOk(arrTy->elem)) return false;
+
+    u32 cap = 16;
+    u32 n = 0;
+    bool direct0 = false;
+    SroaArrayAccess* acc = alloc<SroaArrayAccess>((usize)cap);
+
+    // Snapshot the user list — it mutates as geps are erased later,
+    // but collection happens before any mutation.
+    u32 nu = alloca->base.nusers;
+    IrInst** users = alloc<IrInst*>((usize)(nu > 0 ? nu : 1));
+    for (u32 i = 0; i < nu; i++) users[i] = alloca->base.users[i];
+
+    for (u32 i = 0; i < nu; i++)
+    {
+        IrInst* u = users[i];
+        if (u == null) continue;
+        // Users in unreachable blocks (orphaned loop remnants some
+        // transforms leave behind) are invisible to the printed module
+        // and to every other pass — they must not veto the split. The
+        // split rewires them onto slot 0 so no operand dangles.
+        if (u->parent == null || irDomtreeIdom(dt, u->parent) == null)
+            continue;
+        // The gep+0 fold leaves scalar loads/stores sitting directly
+        // on the array alloca — the base address IS element 0, so
+        // they count as index-0 accesses when the accessed type is
+        // the element type (a whole-array access has the array type
+        // and is rejected by the type check).
+        if (u->opcode == IrOpcode::Load && u->nops >= 1 &&
+            u->ops[0] == &alloca->base && u->base.type == arrTy->elem)
+        {
+            direct0 = true;
+            continue;
+        }
+        if (u->opcode == IrOpcode::Store && u->nops >= 2 &&
+            u->ops[1] == &alloca->base &&
+            u->ops[0] != null && u->ops[0]->type == arrTy->elem)
+        {
+            direct0 = true;
+            continue;
+        }
+        if (u->opcode != IrOpcode::Gep || u->nops != 2 ||
+            u->ops[0] != &alloca->base ||
+            u->ops[1] == null ||
+            u->ops[1]->kind != IrValueKind::ConstInt)
+        {
+            dealloc<IrInst*>(users);
+            dealloc<SroaArrayAccess>(acc);
+            return false;
+        }
+        u64 idx = u->ops[1]->valData;
+        if (idx >= (u64)count)
+        {
+            dealloc<IrInst*>(users);
+            dealloc<SroaArrayAccess>(acc);
+            return false;
+        }
+        // Every use of the gep result must be a load/store address.
+        for (u32 gi = 0; gi < u->base.nusers; gi++)
+        {
+            IrInst* g = u->base.users[gi];
+            if (g == null) continue;
+            bool ok = false;
+            if (g->opcode == IrOpcode::Load && g->nops >= 1 &&
+                g->ops[0] == &u->base &&
+                g->base.type == arrTy->elem)
+                ok = true;
+            else if (g->opcode == IrOpcode::Store && g->nops >= 2 &&
+                g->ops[1] == &u->base &&
+                g->ops[0] != null && g->ops[0]->type == arrTy->elem)
+                ok = true;
+            if (!ok)
+            {
+                dealloc<IrInst*>(users);
+                dealloc<SroaArrayAccess>(acc);
+                return false;
+            }
+        }
+        if (u->base.nusers == 0)
+        {
+            // dead gep — still fine, it just maps to an unused slot
+        }
+        if (n >= cap)
+        {
+            u32 nc = cap * 2;
+            SroaArrayAccess* na = alloc<SroaArrayAccess>((usize)nc);
+            for (u32 j = 0; j < n; j++) na[j] = acc[j];
+            dealloc<SroaArrayAccess>(acc);
+            acc = na;
+            cap = nc;
+        }
+        acc[n].gep = u;
+        acc[n].index = (u32)idx;
+        n++;
+    }
+    dealloc<IrInst*>(users);
+    if (n == 0 && !direct0)
+    {
+        dealloc<SroaArrayAccess>(acc);
+        return false;
+    }
+    *out = acc;
+    *outN = n | (direct0 ? 0x80000000u : 0u);
+    return true;
+}
+
+// Split `alloca` into per-index element allocas and rewire the gep
+// users. Caller guarantees sroaArrayCollect succeeded.
+void sroaArraySplit(IrFunc* func, IrContext* ctx, IrInst* alloca,
+                  SroaArrayAccess* acc, u32 n)
+{
+    (void)func;
+    bool direct0 = (n & 0x80000000u) != 0;
+    n &= 0x7FFFFFFFu;
+    IrType* arrTy = alloca->base.type;
+    IrType* elemTy = arrTy->elem;
+    IrBlock* bb = alloca->parent;
+    if (bb == null) return;
+
+    // Lazily created element slots, indexed by element index.
+    u32 count = arrTy->count;
+    IrInst** slots = alloc<IrInst*>((usize)count);
+    for (u32 i = 0; i < count; i++) slots[i] = null;
+    IrType* slotTy = ctx->tyPtr(elemTy);
+    if (direct0 && slots[0] == null)
+    {
+        IrInst* el = ctx->createInst(IrOpcode::Alloca, slotTy, null, 0, 0, 0);
+        bb->insertBefore(el, alloca);
+        slots[0] = el;
+    }
+
+    for (u32 i = 0; i < n; i++)
+    {
+        IrInst* g = acc[i].gep;
+        u32 k = acc[i].index;
+        if (slots[k] == null)
+        {
+            IrInst* el = ctx->createInst(IrOpcode::Alloca, slotTy, null, 0, 0, 0);
+            bb->insertBefore(el, alloca);
+            slots[k] = el;
+        }
+        IrValue* rep = &slots[k]->base;
+        // Rewire each load/store address operand off the gep.
+        u32 nu = g->base.nusers;
+        IrInst** gus = alloc<IrInst*>((usize)(nu > 0 ? nu : 1));
+        for (u32 gi = 0; gi < nu; gi++) gus[gi] = g->base.users[gi];
+        for (u32 gi = 0; gi < nu; gi++)
+        {
+            IrInst* gu = gus[gi];
+            if (gu == null) continue;
+            for (u32 oi = 0; oi < gu->nops; oi++)
+            {
+                if (gu->ops[oi] == &g->base)
+                {
+                    g->base.removeUser(gu);
+                    gu->ops[oi] = rep;
+                    rep->addUser(gu);
+                }
+            }
+        }
+        dealloc<IrInst*>(gus);
+        g->erase();
+    }
+    // Whatever still references the alloca — direct index-0 accesses
+    // collection approved, plus any unreachable-block users it
+    // ignored — gets pointed at element slot 0 so no operand dangles
+    // when the alloca is erased. Unreachable code's semantics do not
+    // matter; pointer validity does.
+    if (alloca->base.nusers > 0)
+    {
+        if (slots[0] == null)
+        {
+            IrInst* el = ctx->createInst(IrOpcode::Alloca, slotTy, null, 0, 0, 0);
+            bb->insertBefore(el, alloca);
+            slots[0] = el;
+        }
+        IrValue* rep = &slots[0]->base;
+        u32 nu = alloca->base.nusers;
+        IrInst** aus = alloc<IrInst*>((usize)(nu > 0 ? nu : 1));
+        for (u32 ai = 0; ai < nu; ai++) aus[ai] = alloca->base.users[ai];
+        for (u32 ai = 0; ai < nu; ai++)
+        {
+            IrInst* au = aus[ai];
+            if (au == null) continue;
+            for (u32 oi = 0; oi < au->nops; oi++)
+            {
+                if (au->ops[oi] == &alloca->base)
+                {
+                    alloca->base.removeUser(au);
+                    au->ops[oi] = rep;
+                    rep->addUser(au);
+                }
+            }
+        }
+        dealloc<IrInst*>(aus);
+    }
+    dealloc<IrInst*>(slots);
+    alloca->erase();
+}
 
 // Return Value Optimization (RVO)
 // Replaces alloca→store→load patterns with direct value forwarding.
 
 pub bool muvmPassSROA(IrFunc* func, rawptr userdata)
 {
+    IrContext* ctx = (IrContext*)userdata;
     if (func == null || func->isExtern) return false;
     if (func->nblocks == 0) return false;
+    if (ctx == null) return false;
     bool changed = false;
 
     IrDomTree* dt = irDomtreeNew(func);
@@ -21,6 +260,23 @@ pub bool muvmPassSROA(IrFunc* func, rawptr userdata)
         {
             IrInst* inst = bb->insts[ii];
             if (inst->opcode != IrOpcode::Alloca) continue;
+
+            if (inst->base.type != null &&
+                inst->base.type->kind == IrTypeKind::Array)
+            {
+                SroaArrayAccess* acc = null;
+                u32 nAcc = 0;
+                if (sroaArrayCollect(inst, dt, &acc, &nAcc))
+                {
+                    sroaArraySplit(func, ctx, inst, acc, nAcc);
+                    dealloc<SroaArrayAccess>(acc);
+                    changed = true;
+                    continue;
+                }
+                // Collection failed — the gep+0 fold can leave an
+                // array alloca with direct scalar load/store users,
+                // which the RVO path below handles fine. Fall through.
+            }
 
             IrInst* storeInst = null;
             IrInst*[16] loadInsts;
@@ -168,6 +424,316 @@ pub bool muvmPassSROA(IrFunc* func, rawptr userdata)
         }
     }
 
+    if (sroaDeadAllocaSweep(func)) changed = true;
+
     irDomtreeFree(dt);
+    return changed;
+}
+
+// Dead-allocation sweep: an alloca whose every use is a store
+// through the address operand is never read — the stores and the
+// allocation are all dead. This catches the leftovers scalar
+// replacement and the array split produce (stored-but-never-loaded
+// slots), which neither dse (overwrite-only) nor adce (stores have
+// side effects) can remove. Also exposed as its own late pipeline
+// node: loads that make an alloca look live are often removed by
+// passes running after sroa, so the sweep must re-run near the end.
+// Pure value ops whose result being unused makes the inst itself
+// dead — no side effects, no terminator semantics. A dead gep/load
+// through an alloca masks the dead-store pattern below, so the sweep
+// erases these first. Stores, calls, atomics, phis and terminators
+// are never in this set.
+bool sroaDeadPureOk(IrOpcode op)
+{
+    switch (op)
+    {
+        IrOpcode::Neg | IrOpcode::Not |
+        IrOpcode::Add | IrOpcode::Sub | IrOpcode::Mul |
+        IrOpcode::MulHi | IrOpcode::SMulHi |
+        IrOpcode::SDiv | IrOpcode::UDiv | IrOpcode::SRem | IrOpcode::URem |
+        IrOpcode::And | IrOpcode::Or | IrOpcode::Xor |
+        IrOpcode::Shl | IrOpcode::Ashr | IrOpcode::Lshr |
+        IrOpcode::Load |
+        IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext |
+        IrOpcode::FpTrunc | IrOpcode::FpExt |
+        IrOpcode::FpToSi | IrOpcode::SiToFp | IrOpcode::FpToUi | IrOpcode::UiToFp |
+        IrOpcode::Bitcast |
+        IrOpcode::ICmp | IrOpcode::FCmp |
+        IrOpcode::CtPop | IrOpcode::CtLz | IrOpcode::CtTz |
+        IrOpcode::Rotl | IrOpcode::Rotr | IrOpcode::Bswap |
+        IrOpcode::SMin | IrOpcode::SMax | IrOpcode::UMin | IrOpcode::UMax |
+        IrOpcode::Abs |
+        IrOpcode::FAdd | IrOpcode::FSub | IrOpcode::FMul | IrOpcode::FDiv |
+        IrOpcode::Fma | IrOpcode::FAbs | IrOpcode::FSqrt |
+        IrOpcode::VecAdd | IrOpcode::VecSub | IrOpcode::VecMul | IrOpcode::VecDiv |
+        IrOpcode::VecFAdd | IrOpcode::VecFSub | IrOpcode::VecFMul | IrOpcode::VecFDiv |
+        IrOpcode::VecMin | IrOpcode::VecMax |
+        IrOpcode::VecBroadcast | IrOpcode::ShuffleVector |
+        IrOpcode::ExtractElement | IrOpcode::InsertElement |
+        IrOpcode::ExtractValue | IrOpcode::InsertValue |
+        IrOpcode::Select |
+        IrOpcode::Gep => { return true; },
+        else => { return false; },
+    }
+}
+
+// Does `v` root at a candidate alloca through geps only?
+bool sroaAddrRootIn(IrValue* v, IrInst** cand, u32 nc)
+{
+    u32 d = 0;
+    while (v != null && d < 64)
+    {
+        if (v->kind != IrValueKind::Inst) return false;
+        IrInst* ii = (IrInst*)v;
+        if (ii->opcode == IrOpcode::Alloca)
+        {
+            for (u32 i = 0; i < nc; i++)
+                if (&cand[i]->base == v) return true;
+            return false;
+        }
+        if (ii->opcode != IrOpcode::Gep || ii->nops < 1) return false;
+        v = ii->ops[0];
+        d++;
+    }
+    return false;
+}
+
+// Per-iteration memo for sroaDeadOk — deadness of an inst is a pure
+// function of the inst once the candidate set is fixed, so shared
+// subgraphs are walked once per sweep iteration instead of once per
+// alloca (diamond-heavy functions made the unmemoized version
+// quadratic). Open-addressing id->state map; ids start at 1 so 0 is
+// the empty marker. When the table hits 75% load it stops inserting —
+// memoization is an optimization, never a correctness requirement.
+struct SroaDeadMemo
+{
+    u32* keys;
+    i8* vals;
+    u32 cap;
+    u32 cnt;
+
+    SroaDeadMemo new(u32 cap)
+    {
+        SroaDeadMemo m;
+        m.keys = alloc<u32>((usize)cap);
+        m.vals = alloc<i8>((usize)cap);
+        for (u32 i = 0; i < cap; i++) { m.keys[i] = 0; m.vals[i] = 0; }
+        m.cap = cap;
+        m.cnt = 0;
+        return m;
+    }
+
+    void clear()
+    {
+        for (u32 i = 0; i < self.cap; i++) self.keys[i] = 0;
+        self.cnt = 0;
+    }
+
+    void deinit()
+    {
+        if (self.keys != null) dealloc<u32>(self.keys);
+        if (self.vals != null) dealloc<i8>(self.vals);
+    }
+
+    i8 get(u32 id)
+    {
+        u32 mask = self.cap - 1;
+        u32 h = (u32)(id * 2654435761u) & mask;
+        while (true)
+        {
+            u32 k = self.keys[h];
+            if (k == 0) return 0;
+            if (k == id) return self.vals[h];
+            h = (h + 1) & mask;
+        }
+    }
+
+    void put(u32 id, i8 v)
+    {
+        if (self.cnt * 4 >= self.cap * 3) return;
+        u32 mask = self.cap - 1;
+        u32 h = (u32)(id * 2654435761u) & mask;
+        while (true)
+        {
+            u32 k = self.keys[h];
+            if (k == 0)
+            {
+                self.keys[h] = id;
+                self.vals[h] = v;
+                self.cnt++;
+                return;
+            }
+            if (k == id) { self.vals[h] = v; return; }
+            h = (h + 1) & mask;
+        }
+    }
+}
+
+// Deadness relative to the candidate set: a store is dead when its
+// address derives from a candidate alloca (the memory is never
+// observably read); a pure inst is dead when every user is dead.
+// Anything else — calls, atomics, phis, terminators, stores to
+// non-candidate addresses — is live and poisons the whole chain.
+bool sroaDeadOk(IrInst* u, IrInst** cand, u32 nc, u32 depth, SroaDeadMemo* memo)
+{
+    if (u == null || depth > 48) return false;
+    i8 hit = memo->get(u->base.id);
+    if (hit != 0) return hit == 1;
+    bool res;
+    if (u->opcode == IrOpcode::Store)
+    {
+        res = u->nops >= 2 && u->ops[1] != null &&
+              sroaAddrRootIn(u->ops[1], cand, nc);
+    }
+    else if (!sroaDeadPureOk(u->opcode))
+    {
+        res = false;
+    }
+    else
+    {
+        res = true;
+        for (u32 i = 0; i < u->base.nusers; i++)
+        {
+            IrInst* w = u->base.users[i];
+            if (w == null) continue;
+            if (!sroaDeadOk(w, cand, nc, depth + 1, memo)) { res = false; break; }
+        }
+    }
+    memo->put(u->base.id, res ? 1 : 2);
+    return res;
+}
+
+// Post-order collect of the dead user-closure (users before defs so
+// erase() never sees a freed operand). seen[] dedups diamonds.
+// Returns false on capacity overflow — caller must skip erasure.
+bool sroaDeadCollect(IrInst* u, IrInst** seen, u32* ns, u32 capS,
+                     IrInst** order, u32* no, u32 capO, u32 depth)
+{
+    if (u == null || depth > 48) return true;
+    for (u32 i = 0; i < *ns; i++)
+        if (seen[i] == u) return true;
+    if (*ns >= capS || *no >= capO) return false;
+    seen[(*ns)++] = u;
+    if (u->opcode == IrOpcode::Store)
+    {
+        order[(*no)++] = u;
+        return true;
+    }
+    for (u32 i = 0; i < u->base.nusers; i++)
+    {
+        IrInst* w = u->base.users[i];
+        if (w != null && !sroaDeadCollect(w, seen, ns, capS, order, no, capO, depth + 1))
+            return false;
+    }
+    order[(*no)++] = u;
+    return true;
+}
+
+bool sroaDeadAllocaSweep(IrFunc* func)
+{
+    // Collect every alloca as a deadness candidate.
+    u32 na = 0;
+    for (u32 bi = 0; bi < func->nblocks; bi++)
+    {
+        IrBlock* bb = func->blocks[bi];
+        for (u32 ii = 0; ii < bb->ninsts; ii++)
+        {
+            IrInst* inst = bb->insts[ii];
+            if (inst != null && inst->opcode == IrOpcode::Alloca) na++;
+        }
+    }
+    if (na == 0) return false;
+    IrInst** cand = alloc<IrInst*>((usize)na);
+    u32 nc = 0;
+    for (u32 bi = 0; bi < func->nblocks; bi++)
+    {
+        IrBlock* bb = func->blocks[bi];
+        for (u32 ii = 0; ii < bb->ninsts; ii++)
+        {
+            IrInst* inst = bb->insts[ii];
+            if (inst != null && inst->opcode == IrOpcode::Alloca) cand[nc++] = inst;
+        }
+    }
+    // Greatest fixpoint: evict any alloca with a user that cannot be
+    // dead relative to the current candidate set. Mutual deadness
+    // (store-to-B fed by load-from-A and vice versa) survives because
+    // both stay candidates until proven otherwise. The memo is cleared
+    // each iteration — deadOk results are only valid for the candidate
+    // set they were computed against.
+    SroaDeadMemo memo = SroaDeadMemo::new(8192);
+    bool shrunk = true;
+    while (shrunk && nc > 0)
+    {
+        shrunk = false;
+        memo.clear();
+        u32 w = 0;
+        for (u32 i = 0; i < nc; i++)
+        {
+            IrInst* a = cand[i];
+            bool dead = true;
+            for (u32 ui = 0; ui < a->base.nusers; ui++)
+            {
+                IrInst* u = a->base.users[ui];
+                if (u == null) continue;
+                if (!sroaDeadOk(u, cand, nc, 0, &memo)) { dead = false; break; }
+            }
+            if (dead) cand[w++] = a;
+            else shrunk = true;
+        }
+        nc = w;
+    }
+    memo.deinit();
+    if (nc == 0)
+    {
+        dealloc<IrInst*>(cand);
+        return false;
+    }
+    // Erase each surviving cluster: dead user-closure first (post-order
+    // puts users before defs), then the alloca itself.
+    bool changed = false;
+    u32 capC = 4096;
+    IrInst** seen = alloc<IrInst*>((usize)capC);
+    IrInst** order = alloc<IrInst*>((usize)capC);
+    for (u32 i = 0; i < nc; i++)
+    {
+        IrInst* a = cand[i];
+        if (a->parent == null) continue;   // already erased as part of an earlier cluster
+        u32 ns = 0;
+        u32 no = 0;
+        bool ok = true;
+        for (u32 ui = 0; ui < a->base.nusers; ui++)
+        {
+            IrInst* u = a->base.users[ui];
+            if (u != null && !sroaDeadCollect(u, seen, &ns, capC, order, &no, capC, 0))
+            {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;   // oversized cluster — leave for a later round
+        for (u32 k = 0; k < no; k++)
+            if (order[k]->parent != null) order[k]->erase();
+        a->erase();
+        changed = true;
+    }
+    dealloc<IrInst*>(order);
+    dealloc<IrInst*>(seen);
+    dealloc<IrInst*>(cand);
+    return changed;
+}
+
+pub bool muvmPassDeadAlloca(IrFunc* func, rawptr userdata)
+{
+    if (func == null || func->isExtern || func->nblocks == 0) return false;
+    // Orphaned CFG lobes created after the last simplifycfg node keep
+    // hidden operand users (geps/loads the printer never shows) that
+    // would keep dead allocas looking live — and break reparse
+    // fixpoint. GC them first so the sweep sees the real use set.
+    // Dead pure chains (gep->load->add trees orphaned by late folds)
+    // keep allocas looking live — sweep them first, same trick
+    // slp_vec uses after vectorizing.
+    bool changed = muvmPassAdce(func, userdata);
+    if (muvmRemoveUnreachableBlocks(func)) changed = true;
+    if (sroaDeadAllocaSweep(func)) changed = true;
     return changed;
 }

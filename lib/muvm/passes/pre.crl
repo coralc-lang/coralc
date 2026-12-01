@@ -28,7 +28,9 @@
 
 import muvm::passes::common { gVerbose, muvmIsSpecSafe };
 import muvm::irOps { IrOpcode, irOpcodeIsCommutative };
-import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, FunctionAnalysisCache };
+import muvm::passes::alias_analysis { AliasAnalysis };
+import muvm::irMetadata { callMayWriteMemory };
 import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeIdom, irDomtreeDominates };
 import std::mman { alloc, dealloc };
 import std::ios { eprintln };
@@ -75,6 +77,11 @@ pub struct PrePass
 
     PrePtrSet movable;
 
+    // lazy shared alias analysis for the load-anticipation writer check
+    AliasAnalysis aa;
+    bool aaReady;
+    bool ownAA;
+
     PrePass new(IrContext* ctx)
     {
         return PrePass {
@@ -85,8 +92,31 @@ pub struct PrePass
             .buckets = null,
             .capBuckets = 0,
             .nBuckets = 0,
-            .movable = PrePtrSet { null, 0, 0 }
+            .movable = PrePtrSet { null, 0, 0 },
+            .aa = AliasAnalysis::new(ctx), .aaReady = false, .ownAA = false
         };
+    }
+
+    void ensureAA()
+    {
+        if (self.aaReady || self.func == null) return;
+        FunctionAnalysisCache* cache = self.ctx->getOrCreateAnalysisCache(self.func);
+        AliasAnalysis* cached = (AliasAnalysis*)cache->aliasAnalysis;
+        if (cached != null && cache->generation == self.ctx->analysisGeneration)
+            self.aa = *cached;
+        else
+        {
+            self.aa.analyze(self.func);
+            self.ownAA = true;
+        }
+        self.aaReady = true;
+    }
+
+    void releaseAA()
+    {
+        if (self.ownAA) self.aa.deinit();
+        self.aaReady = false;
+        self.ownAA = false;
     }
 
     void deinit()
@@ -107,6 +137,7 @@ pub struct PrePass
         }
         if (self.movable.slots != null)
             dealloc<IrInst*>(self.movable.slots);
+        self.releaseAA();
     }
 
     // -------- hashing (same recipe as gvn) -------------------------------
@@ -529,9 +560,17 @@ pub struct PrePass
         // pure trapping ops (sdiv/fdiv/...) carry no memory hazard —
         // SSA operands are immutable, so anticipation alone suffices.
         if (proto->opcode != IrOpcode::Load) return true;
-        // loads additionally need a clobber-free dominated region:
-        // no may-alias writer anywhere L dominates (L's own insts all
-        // precede the insertion point, so they are excluded)
+        // loads additionally need a clobber-free dominated region —
+        // but "clobber-free" is per-writer, not per-block: a store
+        // that provably can't alias the load's address (isNoAlias via
+        // the shared points-to analysis) does not block anticipation,
+        // same as LLVM's LICM/PRE memory dependence checks. Writers
+        // with unknown memory effects (atomics, fences, inline asm,
+        // GC ops, landing pads) still poison conservatively.
+        IrValue* addr = proto->nops > 0 ? proto->ops[0] : null;
+        if (addr == null) return false;
+        self.ensureAA();
+        if (!self.aaReady) return false;
         for (u32 i = 0; i < self.func->nblocks; i++)
         {
             IrBlock* b = self.func->blocks[i];
@@ -540,16 +579,26 @@ pub struct PrePass
             for (u32 j = 0; j < b->ninsts; j++)
             {
                 IrInst* in = b->insts[j];
-                if (in == null) continue;
+                if (in == null || in == proto) continue;
                 switch (in->opcode)
                 {
-                    IrOpcode::Store |
+                    IrOpcode::Store =>
+                    {
+                        if (in->nops < 2 || in->ops[1] == null) return false;
+                        if (!self.aa.isNoAlias(addr, in->ops[1])) return false;
+                        break;
+                    },
+                    IrOpcode::Call =>
+                    {
+                        if (!callMayWriteMemory(in)) break;
+                        if (self.aa.mayCallClobber(in, addr)) return false;
+                        break;
+                    },
                     IrOpcode::AtomicStore |
                     IrOpcode::AtomicRmw |
                     IrOpcode::AtomicCmpXchg |
                     IrOpcode::Fence |
-                    IrOpcode::InlineAsm |
-                    IrOpcode::Call => { return false; },
+                    IrOpcode::InlineAsm => { return false; },
                     else => { break; }
                 }
             }

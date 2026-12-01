@@ -1,7 +1,8 @@
 #[[no_drop_all]]
-import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, FunctionAnalysisCache };
 import muvm::irMetadata { callMayReadMemory };
 import muvm::irOps { IrOpcode };
+import muvm::passes::alias_analysis { AliasAnalysis };
 import std::mman { alloc, dealloc };
 
 // Dead store elimination.
@@ -10,28 +11,68 @@ import std::mman { alloc, dealloc };
 // later store to a must-aliasing address — before any load, call, fence or
 // atomic touches it — never contributes to the program state and is removed.
 //
-// Ported from wallvm's dse with alias analysis disabled: must-alias is
-// currently decided by pointer equality only. A must-alias oracle can be
-// layered back in once muvm grows an alias_analysis pass.
+// Must-alias comes from the shared points-to analysis (same object +
+// identical constant byte offset), so `store` through two different SSA
+// geps computing the same address still kills. Loads invalidate only the
+// tracked stores they may actually alias — a load of an unrelated alloca no
+// longer flushes the whole table (LLVM DSE does the same via BasicAA).
 //
-// Conservative by design — any instruction that can read or write memory
-// (call, atomic, fence, inline asm, landing pad) flushes the tracked stores.
+// Conservative by design — calls that may read memory, atomics, fences,
+// inline asm and landing pads still flush every tracked store.
 pub struct DsePass
 {
     IrContext* ctx;
     u64 removed;
+    IrFunc* curFunc;
+    // Shared points-to analysis, resolved lazily through the function
+    // analysis cache (same pattern as machine_opt/loopver) — functions
+    // whose stores all pointer-match and have no loads never pay for it.
+    AliasAnalysis aa;
+    bool aaReady;
+    bool ownAA;
 
     DsePass new(IrContext* ctx)
     {
         return DsePass {
             .ctx = ctx,
-            .removed = 0
+            .removed = 0,
+            .curFunc = null,
+            .aa = AliasAnalysis::new(ctx),
+            .aaReady = false,
+            .ownAA = false
         };
+    }
+
+    void ensureAA()
+    {
+        if (self.aaReady || self.curFunc == null) return;
+        FunctionAnalysisCache* cache = self.ctx->getOrCreateAnalysisCache(self.curFunc);
+        AliasAnalysis* cached = (AliasAnalysis*)cache->aliasAnalysis;
+        if (cached != null && cache->generation == self.ctx->analysisGeneration)
+        {
+            // shallow copy shares the cached object's arrays — ownAA
+            // stays false so releaseAA never frees them
+            self.aa = *cached;
+        }
+        else
+        {
+            self.aa.analyze(self.curFunc);
+            self.ownAA = true;
+        }
+        self.aaReady = true;
+    }
+
+    void releaseAA()
+    {
+        if (self.ownAA) self.aa.deinit();
+        self.aaReady = false;
+        self.ownAA = false;
     }
 
     bool run(IrFunc* func)
     {
         self.removed = 0;
+        self.curFunc = func;
         bool changed = false;
 
         for (u32 bi = 0; bi < func->nblocks; bi++)
@@ -39,6 +80,8 @@ pub struct DsePass
             IrBlock* bb = func->blocks[bi];
             if (self.sweepBlock(bb)) changed = true;
         }
+        self.releaseAA();
+        self.curFunc = null;
         return changed;
     }
 
@@ -91,15 +134,30 @@ pub struct DsePass
             if (inst->opcode == IrOpcode::Store && inst->nops >= 2)
             {
                 IrValue* addr = inst->ops[1];
-                // Must-alias: identical address SSA value. Anything
-                // weaker (GEP offsets, bitcasts) is left alone until an
-                // alias analysis pass exists.
+                // Fast path: identical address SSA value. On a miss, the
+                // points-to analysis may still prove must-alias (same
+                // object, same constant byte offset through different
+                // geps/bitcasts) — built lazily on first need.
                 i32 hit = -1;
                 for (u32 k = 0; k < tracked; k++)
                 {
                     if (addrs[k] == addr) {
                         hit = (i32)k;
                         break;
+                    }
+                }
+                if (hit < 0 && tracked > 0)
+                {
+                    self.ensureAA();
+                    if (self.aaReady)
+                    {
+                        for (u32 k = 0; k < tracked; k++)
+                        {
+                            if (self.aa.isMustAlias(addr, addrs[k])) {
+                                hit = (i32)k;
+                                break;
+                            }
+                        }
                     }
                 }
 
@@ -129,6 +187,34 @@ pub struct DsePass
                     addrs[tracked] = addr;
                     stores[tracked] = inst;
                     tracked++;
+                }
+            }
+            else if (inst->opcode == IrOpcode::Load && inst->nops >= 1 &&
+                     tracked > 0)
+            {
+                // A load observes only the stores it may alias — drop
+                // just those from the dead-candidate table instead of
+                // flushing everything (LLVM DSE's BasicAA behavior).
+                self.ensureAA();
+                if (self.aaReady)
+                {
+                    IrValue* laddr = inst->ops[0];
+                    u32 k = 0;
+                    while (k < tracked)
+                    {
+                        if (!self.aa.isNoAlias(laddr, addrs[k]))
+                        {
+                            tracked--;
+                            addrs[k] = addrs[tracked];
+                            stores[k] = stores[tracked];
+                            continue;
+                        }
+                        k++;
+                    }
+                }
+                else
+                {
+                    tracked = 0;
                 }
             }
             else if (self.isBarrier(inst)) {
