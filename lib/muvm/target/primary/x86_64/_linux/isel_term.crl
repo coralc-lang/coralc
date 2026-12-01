@@ -18,7 +18,8 @@ use muvm::target::primary::x86_64::_linux::prologue;
 
 use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, emitRegExact, framelessAlignSub, intSfx, isVRegOperand, loadToReg, loadToXmm, regExactFor, regForWidth, regName, regW, spillOff, storeImmEncodable, storeToVReg, useRbpFrame, vmapFind };
 use muvm::target::primary::x86_64::_linux::isel_int { emitCmpPair };
-use muvm::target::primary::x86_64::_linux::simd { simdCopyVec, simdLoadVec, simdStoreVec };
+use muvm::target::primary::x86_64::_linux::simd { simdCopyVec, simdLoadVec, simdLoadVecW, simdStoreVec, simdStoreRegRsp, simdLoadRspReg, emitVecMovMemPub, emitVecRegPub };
+use muvm::target::primary::x86_64::_linux::hostfeat { hostVecRegBytes };
 
 pub void emitBBLabelName(EmitCtx* c, IrValue* bv)
 {
@@ -502,37 +503,144 @@ pub u32 phiCopyCountFor(EmitCtx* c, IrBlock* pred, IrBlock* sb)
     return n;
 }
 
+/* ---- phi-copy stack scratch -------------------------------------
+ * Parallel-copy cycles that outnumber the register scratches
+ * (r10/r11, xmm15) are broken through slots carved off rsp with
+ * subq and reclaimed by one addq when the edge's copies finish —
+ * works in frameless functions and needs no frame reservation.
+ * Slot k sits stkMark[k] bytes below the rsp value right after its
+ * own sub, so from the *current* rsp its offset is
+ * stkBytes - stkMark[k]. */
+
+u32 phiStkAlloc(EmitCtx* c, u32* stkBytes, i32* stkMark, u32* nstk, u32 sz)
+{
+    u32 szA = (sz + 15) / 16 * 16;
+    c->emit("\tsubq $"); c->emitU64((u64)szA); c->emit(", %rsp\n");
+    *stkBytes += szA;
+    stkMark[*nstk] = (i32)*stkBytes;
+    return (*nstk)++;
+}
+
+i32 phiStkOff(u32 stkBytes, i32* stkMark, u32 slot)
+{
+    return (i32)stkBytes - stkMark[slot];
+}
+
+/* full 64-bit home snapshot gpr -> slot / slot -> gpr at width w */
+void phiGprToSlot(EmitCtx* c, u8 phys, i32 off)
+{
+    c->emit("\tmovq "); c->emit(regName(phys)); c->emit(", ");
+    c->emitI64((i64)off); c->emit("(%rsp)\n");
+}
+
+void phiSlotToGpr(EmitCtx* c, i32 off, u8 phys, u32 w)
+{
+    c->emit("\tmov"); c->emit(intSfx(regW(w))); c->emit(" ");
+    c->emitI64((i64)off); c->emit("(%rsp), ");
+    c->emit(regForWidth(phys, regW(w))); c->emitLine("");
+}
+
+/* checkout a gpr temp for mem<->mem shuffle steps: a free scratch
+ * when one exists, else r10 saved into a fresh stack slot (the
+ * caller restores it after use). Never clobbers a staged value. */
+u8 phiGprTmp(EmitCtx* c, const u8* scrBusy, u32* stkBytes, i32* stkMark,
+             u32* nstk, bool* borrowed, u32* saveSlot)
+{
+    if (!scrBusy[0]) return regs::SCRATCH_A;
+    if (!scrBusy[1]) return regs::SCRATCH_B;
+    *saveSlot = phiStkAlloc(c, stkBytes, stkMark, nstk, 16);
+    phiGprToSlot(c, regs::SCRATCH_A, phiStkOff(*stkBytes, stkMark, *saveSlot));
+    *borrowed = true;
+    return regs::SCRATCH_A;
+}
+
+void phiGprTmpDone(EmitCtx* c, u8 tmp, bool borrowed, u32 saveSlot,
+                   u32 stkBytes, i32* stkMark)
+{
+    if (borrowed)
+        phiSlotToGpr(c, phiStkOff(stkBytes, stkMark, saveSlot),
+                     regs::SCRATCH_A, 64);
+    (void)tmp;
+}
+
+/* checkout an xmm temp: xmm15 when free, else xmm14 saved at the
+ * target's full vector width (it may hold a ymm/zmm vreg) */
+u8 phiXmmTmp(EmitCtx* c, u8 xmmBusy, u32* stkBytes, i32* stkMark,
+             u32* nstk, bool* borrowed, u32* saveSlot, u32* saveNb)
+{
+    if (!xmmBusy) return regs::XMM15;
+    u32 nb = hostVecRegBytes();
+    *saveSlot = phiStkAlloc(c, stkBytes, stkMark, nstk, nb);
+    simdStoreRegRsp(c, 14, phiStkOff(*stkBytes, stkMark, *saveSlot), nb);
+    *borrowed = true;
+    *saveNb = nb;
+    return 14;
+}
+
+void phiXmmTmpDone(EmitCtx* c, bool borrowed, u32 saveSlot, u32 saveNb,
+                   u32 stkBytes, i32* stkMark)
+{
+    if (borrowed)
+        simdLoadRspReg(c, phiStkOff(stkBytes, stkMark, saveSlot), 14, saveNb);
+}
+
+/* vector byte width of a phi src/dst: 16 for scalars, type size
+ * for Vector types (same rule simdLoadVec/simdStoreVec apply) */
+u32 phiVecNb(IrType* t)
+{
+    u32 nb = 16;
+    if (t != null && t->kind == IrTypeKind::Vector)
+        nb = typeSizeBytes(t);
+    return nb;
+}
+
 pub void emitPhiCopiesFor(EmitCtx* c, IrBlock* pred, IrBlock* sb)
 {
     if (pred == null || sb == null) return;
-    /* gather (dstVid, src) pairs for phis in this successor */
-    u32[256] ddst;
-    IrValue*[256] ssrc;
-    i32[256] scoef; /* -1 = normal src, >=0 = scratch reg index */
+    /* gather (dstVid, src) pairs for phis in this successor —
+     * counted first so the list is heap-sized (no silent cap) */
     u32 n = 0;
-    for (u32 pi = 0; pi < sb->ninsts && n < 256; pi++)
+    for (u32 pi = 0; pi < sb->ninsts; pi++)
     {
         IrInst* phi = sb->insts[pi];
         if (phi == null || phi->opcode != IrOpcode::Phi) break;
         u32 dvid = c->vregFor(&phi->base);
-        for (u32 k = 0; k + 1 < phi->nops && n < 256; k += 2)
+        for (u32 k = 0; k + 1 < phi->nops; k += 2)
+            if (phi->ops[k + 1] == &pred->base && phi->ops[k] != null &&
+                !phiSrcIsIdentity(c, dvid, phi->ops[k])) n++;
+    }
+    if (n == 0) return;
+    u32* ddst = alloc<u32>((usize)n);
+    IrValue** ssrc = alloc<IrValue*>((usize)n);
+    i32* scoef = alloc<i32>((usize)n);
+    u32 m = 0;
+    for (u32 pi = 0; pi < sb->ninsts; pi++)
+    {
+        IrInst* phi = sb->insts[pi];
+        if (phi == null || phi->opcode != IrOpcode::Phi) break;
+        u32 dvid = c->vregFor(&phi->base);
+        for (u32 k = 0; k + 1 < phi->nops; k += 2)
         {
             if (phi->ops[k + 1] == &pred->base && phi->ops[k] != null &&
                 !phiSrcIsIdentity(c, dvid, phi->ops[k]))
             {
-                ddst[n] = dvid;
-                ssrc[n] = phi->ops[k];
-                scoef[n] = -1;
-                n++;
+                ddst[m] = dvid;
+                ssrc[m] = phi->ops[k];
+                scoef[m] = -1;
+                m++;
             }
         }
     }
-    if (n == 0) return;
-    u8[256] done;
+    n = m;
+    u8* done = alloc<u8>((usize)n);
     for (u32 i = 0; i < n; i++) done[i] = 0;
     u8[2] scrBusy = { 0, 0 };
     u8 xmmBusy = 0; /* XMM15 is the single xmm cycle scratch */
     u32 remaining = n;
+    /* stack scratch state (see header comment) */
+    u32 stkBytes = 0;
+    i32* stkMark = alloc<i32>((usize)(n * 4 + 16));
+    u32 nstk = 0;
     while (remaining > 0)
     {
         bool progress = false;
@@ -568,75 +676,188 @@ pub void emitPhiCopiesFor(EmitCtx* c, IrBlock* pred, IrBlock* sb)
             /* emit */
             u32 w = c->vregs[(usize)ddst[i]].type != null
                     ? c->vregs[(usize)ddst[i]].type->width : 64;
-            if (scoef[i] >= 0)
+            if (scoef[i] >= 3)
             {
-                /* src is scratch: r10/r11 for gpr, XMM15 (idx 2) for xmm */
-                if (scoef[i] == 2)
+                /* staged on the stack: slot -> dst home */
+                u32 slot = (u32)(scoef[i] - 3);
+                VReg* dr = &c->vregs[(usize)ddst[i]];
+                if (dr->klass == 1)
                 {
-                    simdStoreVec(c, ddst[i], regs::XMM15);
+                    u32 nb = phiVecNb(dr->type);
+                    if ((i32)dr->phys >= 0)
+                    {
+                        emitVecMovMemPub(c, nb);
+                        c->emitI64((i64)phiStkOff(stkBytes, stkMark, slot));
+                        c->emit("(%rsp), ");
+                        emitVecRegPub(c, (u8)dr->phys, nb); c->emitLine("");
+                    }
+                    else
+                    {
+                        bool bor = false; u32 bslot = 0; u32 bnb = 0;
+                        u8 tx = phiXmmTmp(c, xmmBusy, &stkBytes, stkMark,
+                                          &nstk, &bor, &bslot, &bnb);
+                        emitVecMovMemPub(c, nb);
+                        c->emitI64((i64)phiStkOff(stkBytes, stkMark, slot));
+                        c->emit("(%rsp), ");
+                        emitVecRegPub(c, tx, nb); c->emitLine("");
+                        simdStoreVec(c, ddst[i], tx);
+                        phiXmmTmpDone(c, bor, bslot, bnb, stkBytes, stkMark);
+                    }
                 }
                 else
                 {
-                    storeToVReg(c, ddst[i],
-                                scoef[i] == 0 ? regs::SCRATCH_A : regs::SCRATCH_B, w);
+                    i32 dp2 = (i32)dr->phys;
+                    if (dp2 >= 0)
+                    {
+                        phiSlotToGpr(c, phiStkOff(stkBytes, stkMark, slot),
+                                     (u8)dp2, w);
+                    }
+                    else
+                    {
+                        bool bor = false; u32 bslot = 0;
+                        u8 tg = phiGprTmp(c, scrBusy, &stkBytes, stkMark,
+                                          &nstk, &bor, &bslot);
+                        phiSlotToGpr(c, phiStkOff(stkBytes, stkMark, slot), tg, w);
+                        storeToVReg(c, ddst[i], tg, w);
+                        phiGprTmpDone(c, tg, bor, bslot, stkBytes, stkMark);
+                    }
                 }
             }
-            else emitCopyToVReg(c, ssrc[i], ddst[i], w);
+            else if (scoef[i] == 2)
+            {
+                simdStoreVec(c, ddst[i], regs::XMM15);
+            }
+            else if (scoef[i] >= 0)
+            {
+                /* src is scratch: r10/r11 for gpr, XMM15 (idx 2) for xmm */
+                storeToVReg(c, ddst[i],
+                            scoef[i] == 0 ? regs::SCRATCH_A : regs::SCRATCH_B, w);
+            }
+            else
+            {
+                /* normal copy — emitCopyToVReg/simdCopyVec borrow the
+                 * scratches internally, so spilled homes need a
+                 * checked-out temp while a scratch is busy */
+                VReg* dr = &c->vregs[(usize)ddst[i]];
+                if (dr->klass == 1)
+                {
+                    if (!xmmBusy)
+                        emitCopyToVReg(c, ssrc[i], ddst[i], w);
+                    else
+                    {
+                        bool bor = false; u32 bslot = 0; u32 bnb = 0;
+                        u32 nb = phiVecNb(dr->type);
+                        u8 tx = phiXmmTmp(c, xmmBusy, &stkBytes, stkMark,
+                                          &nstk, &bor, &bslot, &bnb);
+                        simdLoadVecW(c, ssrc[i], tx, nb);
+                        simdStoreVec(c, ddst[i], tx);
+                        phiXmmTmpDone(c, bor, bslot, bnb, stkBytes, stkMark);
+                    }
+                }
+                else if ((i32)dr->phys >= 0 || !scrBusy[0])
+                {
+                    emitCopyToVReg(c, ssrc[i], ddst[i], w);
+                }
+                else
+                {
+                    bool bor = false; u32 bslot = 0;
+                    u8 tg = phiGprTmp(c, scrBusy, &stkBytes, stkMark,
+                                      &nstk, &bor, &bslot);
+                    loadToReg(c, ssrc[i], tg, w);
+                    storeToVReg(c, ddst[i], tg, w);
+                    phiGprTmpDone(c, tg, bor, bslot, stkBytes, stkMark);
+                }
+            }
             done[i] = 1;
             remaining--;
             progress = true;
         }
         if (!progress && remaining > 0)
         {
-            /* cycle: break via scratch r10 (idx0) or r11 (idx1) */
+            /* deadlock: break a cycle — register scratch first
+             * (r10/r11 gpr, xmm15 xmm), stack slot when they're all
+             * busy holding staged values. stageVal is the scoef every
+             * copy sharing this src will read from. */
             u32 i = 0;
             while (i < n && (done[i] || scoef[i] >= 0)) i++;
             if (i >= n) break;
             u32 w = c->vregs[(usize)ddst[i]].type != null
                     ? c->vregs[(usize)ddst[i]].type->width : 64;
-            /* vector dst: break the cycle through XMM15 instead of a
-             * gpr scratch (16B won't fit) */
-            if (ddst[i] < c->nvregs && c->vregs[(usize)ddst[i]].klass == 1)
+            bool isXmm = ddst[i] < c->nvregs &&
+                         c->vregs[(usize)ddst[i]].klass == 1;
+            i32 stageVal = -1;
+            i32 svid = isVRegOperand(ssrc[i])
+                       ? vmapFind(&c->vmap, ssrc[i]) : -1;
+            VReg* sr = svid >= 0 ? &c->vregs[(usize)svid] : null;
+            if (!isXmm && !scrBusy[0])
             {
-                if (xmmBusy)
-                {
-                    c->emit("\t# phi cycle overflow (xmm)\n");
-                    for (u32 j = 0; j < n; j++) done[j] = 1;
-                    break;
-                }
+                scrBusy[0] = 1;
+                loadToReg(c, ssrc[i], regs::SCRATCH_A, w);
+                stageVal = 0;
+            }
+            else if (!isXmm && !scrBusy[1])
+            {
+                scrBusy[1] = 1;
+                loadToReg(c, ssrc[i], regs::SCRATCH_B, w);
+                stageVal = 1;
+            }
+            else if (isXmm && !xmmBusy)
+            {
                 xmmBusy = 1;
                 simdLoadVec(c, ssrc[i], regs::XMM15);
-                i32 svid = isVRegOperand(ssrc[i]) ? vmapFind(&c->vmap, ssrc[i]) : -1;
-                i32 sphys = svid >= 0 ? (i32)c->vregs[(usize)svid].phys : -1;
-                for (u32 j = 0; j < n; j++)
-                {
-                    if (done[j] || j == i || scoef[j] >= 0) continue;
-                    if (!isVRegOperand(ssrc[j])) continue;
-                    i32 jvid = vmapFind(&c->vmap, ssrc[j]);
-                    if (jvid < 0) continue;
-                    /* same vreg, or a different vreg sharing the phys —
-                     * both read the value now staged in XMM15 */
-                    if (jvid == svid ||
-                        (sphys >= 0 && (i32)c->vregs[(usize)jvid].phys == sphys))
-                        scoef[j] = 2;
-                }
-                scoef[i] = 2;
-                continue;
+                stageVal = 2;
             }
-            u32 scrIdx = scrBusy[0] ? 1 : 0;
-            if (scrBusy[0] && scrBusy[1])
+            else if (!isXmm)
             {
-                c->emit("\t# phi cycle overflow\n");
-                for (u32 j = 0; j < n; j++) done[j] = 1;
-                break;
+                /* gpr stack break: snapshot src into a fresh rsp slot —
+                 * phys homes store directly, everything else goes
+                 * through a checked-out temp so spilled/const srcs
+                 * and busy scratches are all handled */
+                u32 slot = phiStkAlloc(c, &stkBytes, stkMark, &nstk, 16);
+                if (sr != null && sr->klass != 1 && sr->phys >= 0)
+                {
+                    phiGprToSlot(c, (u8)sr->phys,
+                                 phiStkOff(stkBytes, stkMark, slot));
+                }
+                else
+                {
+                    bool bor = false; u32 bslot = 0;
+                    u8 tg = phiGprTmp(c, scrBusy, &stkBytes, stkMark,
+                                      &nstk, &bor, &bslot);
+                    loadToReg(c, ssrc[i], tg, w);
+                    phiGprToSlot(c, tg,
+                                 phiStkOff(stkBytes, stkMark, slot));
+                    phiGprTmpDone(c, tg, bor, bslot, stkBytes, stkMark);
+                }
+                stageVal = 3 + (i32)slot;
             }
-            scrBusy[scrIdx] = 1;
-            /* save src_i into scratch */
-            loadToReg(c, ssrc[i], scrIdx == 0 ? regs::SCRATCH_A : regs::SCRATCH_B, w);
-            /* all pending copies whose src is ssrc_i — same vreg or a
-             * different vreg sharing its phys — now read scratch */
-            i32 svid = isVRegOperand(ssrc[i]) ? vmapFind(&c->vmap, ssrc[i]) : -1;
-            i32 sphys = svid >= 0 ? (i32)c->vregs[(usize)svid].phys : -1;
+            else
+            {
+                /* xmm stack break — same direct/borrowed-temp split */
+                u32 nb = phiVecNb(sr != null ? sr->type :
+                                  (ssrc[i] != null ? ssrc[i]->type : null));
+                u32 slot = phiStkAlloc(c, &stkBytes, stkMark, &nstk, nb);
+                if (sr != null && sr->klass == 1 && sr->phys >= 0)
+                {
+                    simdStoreRegRsp(c, (u8)sr->phys,
+                                    phiStkOff(stkBytes, stkMark, slot), nb);
+                }
+                else
+                {
+                    bool bor = false; u32 bslot = 0; u32 bnb = 0;
+                    u8 tx = phiXmmTmp(c, xmmBusy, &stkBytes, stkMark,
+                                      &nstk, &bor, &bslot, &bnb);
+                    simdLoadVecW(c, ssrc[i], tx, nb);
+                    simdStoreRegRsp(c, tx,
+                                    phiStkOff(stkBytes, stkMark, slot), nb);
+                    phiXmmTmpDone(c, bor, bslot, bnb, stkBytes, stkMark);
+                }
+                stageVal = 3 + (i32)slot;
+            }
+            /* all pending copies whose src is ssrc[i] — same vreg or a
+             * different vreg sharing its phys — now read the staged
+             * location (scratch reg or stack slot) */
+            i32 sphys = sr != null ? (i32)sr->phys : -1;
             for (u32 j = 0; j < n; j++)
             {
                 if (done[j] || j == i || scoef[j] >= 0) continue;
@@ -645,13 +866,16 @@ pub void emitPhiCopiesFor(EmitCtx* c, IrBlock* pred, IrBlock* sb)
                 if (jvid < 0) continue;
                 if (jvid == svid ||
                     (sphys >= 0 && (i32)c->vregs[(usize)jvid].phys == sphys))
-                    scoef[j] = (i32)scrIdx;
+                    scoef[j] = stageVal;
             }
-            scoef[i] = (i32)scrIdx;
-            /* dst_i now reads scratch — will resolve next pass since
-             * scratch isn't a vreg dst */
+            scoef[i] = stageVal;
         }
     }
+    /* reclaim every stack slot carved during cycle breaks */
+    if (stkBytes > 0)
+        c->emit("\taddq $"); c->emitU64((u64)stkBytes); c->emit(", %rsp\n");
+    dealloc<u32>(ddst); dealloc<IrValue*>(ssrc); dealloc<i32>(scoef);
+    dealloc<u8>(done); dealloc<i32>(stkMark);
 }
 
 pub void emitPhiCopies(EmitCtx* c, IrBlock* pred)
