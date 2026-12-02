@@ -156,13 +156,18 @@ pub struct WinEmitCtx
     IrValue* divB;
     u8 divSigned;
     u8 divValid;
+    /* scalar fp constant pool: dedup by (width,bits); entries emit
+     * inline via pushsection .rdata at first use, later uses are a
+     * bare RIP-relative movss/movsd — the LLVM .LCPI pattern. */
+    u64[64] fpBits;
+    u32[64] fpW;
+    u32[64] fpLab;
+    u32 nfp;
+    u32 fpc;
     /* block emitted immediately after the current one — terminators
      * targeting it need no jmp (fallthrough). Set per-block by the
      * emit loop; null at function end. */
     IrBlock* fallBB;
-    /* Win64: xmm15 is the emitter's xmm scratch but is callee-saved —
-     * functions that can touch it save/restore it in the prologue. */
-    bool saveXmm15;
 
     pub WinEmitCtx new()
     {
@@ -199,8 +204,9 @@ pub struct WinEmitCtx
             .divB = null,
             .divSigned = 0,
             .divValid = 0,
-            .fallBB = null,
-            .saveXmm15 = false
+            .nfp = 0,
+            .fpc = 0,
+            .fallBB = null
         };
         for (u32 i = 0; i < 8; i++) c.calleeList[i] = 0;
         vmapInit(&c.vmap, 256);
@@ -529,6 +535,60 @@ pub void emitRegExact(WinEmitCtx* c, u8 r, u32 w)
 }
 
 
+/* exact operand-width register name: 8/16/32/64. Unlike regForWidth this
+ * keeps sub-32-bit values in their true byte/word form for cmp/test and
+ * narrow div/rem sequences. */
+pub str regExactFor(u8 r, u32 w)
+{
+    if (w <= 8)
+    {
+        switch (r)
+        {
+            0 => { return "%al"; },
+            1 => { return "%cl"; },
+            2 => { return "%dl"; },
+            3 => { return "%bl"; },
+            4 => { return "%spl"; },
+            5 => { return "%bpl"; },
+            6 => { return "%sil"; },
+            7 => { return "%dil"; },
+            8 => { return "%r8b"; },
+            9 => { return "%r9b"; },
+            10 => { return "%r10b"; },
+            11 => { return "%r11b"; },
+            12 => { return "%r12b"; },
+            13 => { return "%r13b"; },
+            14 => { return "%r14b"; },
+            15 => { return "%r15b"; },
+            else => { return regName(r); }
+        }
+    }
+    if (w <= 16)
+    {
+        switch (r)
+        {
+            0 => { return "%ax"; },
+            1 => { return "%cx"; },
+            2 => { return "%dx"; },
+            3 => { return "%bx"; },
+            4 => { return "%sp"; },
+            5 => { return "%bp"; },
+            6 => { return "%si"; },
+            7 => { return "%di"; },
+            8 => { return "%r8w"; },
+            9 => { return "%r9w"; },
+            10 => { return "%r10w"; },
+            11 => { return "%r11w"; },
+            12 => { return "%r12w"; },
+            13 => { return "%r13w"; },
+            14 => { return "%r14w"; },
+            15 => { return "%r15w"; },
+            else => { return regName(r); }
+        }
+    }
+    return regForWidth(r, w <= 32 ? 32 : 64);
+}
+
 pub u8 argRegPhys(u8 i)
 {
     /* Win64 integer arg registers: rcx rdx r8 r9 */
@@ -732,11 +792,9 @@ pub bool useRbpFrame(WinEmitCtx* c)
  * when the function actually calls something. */
 pub i64 framelessAlignSub(WinEmitCtx* c)
 {
-    i64 extra = c->saveXmm15 ? 16 : 0;
-    if (!c->hasCalls && extra == 0) return 0;
-    i64 mis = (8 + 8 * (i64)c->ncallee + extra) % 16;
-    i64 pad = mis == 0 ? 0 : 16 - mis;
-    return extra + pad;
+    if (!c->hasCalls) return 0;
+    i64 mis = (8 + 8 * (i64)c->ncallee) % 16;
+    return mis == 0 ? 0 : 16 - mis;
 }
 
 /* spill slot byte offset from rbp (positive magnitude) */
@@ -1151,6 +1209,27 @@ pub void emitOpMem(WinEmitCtx* c, str sop, u32 w, i32 slotOff, bool isAlloca, u8
 }
 
 
+/* bulk memory copy for aggregate moves/returns: rep movsq for the
+ * 8-byte bulk plus a rep movsb tail for the remainder. Requires
+ * rsi=src, rdi=dst, rcx free — same contract as the old rep movsb
+ * sites. */
+pub void emitRepMovs(WinEmitCtx* c, u64 bytes)
+{
+    u64 q = bytes / 8;
+    u64 r = bytes % 8;
+    if (q > 0)
+    {
+        c->emit("\tmovq $"); c->emitU64(q); c->emit(", %rcx\n");
+        c->emitLine("\trep movsq");
+    }
+    if (r > 0)
+    {
+        c->emit("\tmovq $"); c->emitU64(r); c->emit(", %rcx\n");
+        c->emitLine("\trep movsb");
+    }
+}
+
+
 pub void emitUnimplemented(WinEmitCtx* ctx, IrInst* inst, String* err)
 {
     err->pushView("primary/x86_64/windows: unimplemented opcode ");
@@ -1259,17 +1338,36 @@ pub void loadToXmm(WinEmitCtx* c, IrValue* src, u8 dphys, u32 w)
     }
     if (src->kind == IrValueKind::ConstFloat || src->kind == IrValueKind::ConstInt)
     {
-        /* valData holds the raw bit pattern for both kinds */
-        if (w <= 32)
+        /* RIP-relative pool load (LLVM .LCPI style): dedup per
+         * function, data emitted inline at first use via
+         * pushsection — no gpr scratch clobbered, one memory op */
+        u64 bits = w <= 32 ? (src->valData & 0xFFFFFFFFu) : src->valData;
+        u32 pw = w <= 32 ? 32 : 64;
+        u32 lab = 0xFFFFFFFFu;
+        for (u32 i = 0; i < c->nfp; i++)
         {
-            c->emit("\tmovl $"); c->emitU64(src->valData & 0xFFFFFFFFu); c->emit(", %r10d\n");
-            c->emit("\tmovd %r10d, "); emitXmmReg(c, dphys); c->emitLine("");
+            if (c->fpBits[i] == bits && c->fpW[i] == pw) { lab = c->fpLab[i]; break; }
         }
-        else
+        if (lab == 0xFFFFFFFFu)
         {
-            c->emit("\tmovq $"); c->emitU64(src->valData); c->emit(", %r10\n");
-            c->emit("\tmovq %r10, "); emitXmmReg(c, dphys); c->emitLine("");
+            lab = c->fpc;
+            c->fpc += 1;
+            c->emitLine("\t.pushsection\t.rdata");
+            c->emit(".Lfp"); c->emitU64((u64)c->func->base.id); c->emit("_");
+            c->emitU64((u64)lab); c->emitLine(":");
+            if (pw == 32) { c->emit("\t.long "); c->emitU64(bits); c->emitLine(""); }
+            else { c->emit("\t.quad "); c->emitU64(bits); c->emitLine(""); }
+            c->emitLine("\t.popsection");
+            if (c->nfp < 64)
+            {
+                c->fpBits[c->nfp] = bits; c->fpW[c->nfp] = pw;
+                c->fpLab[c->nfp] = lab; c->nfp += 1;
+            }
         }
+        c->emit("\t"); c->emit(pw == 32 ? "movss " : "movsd ");
+        c->emit(".Lfp"); c->emitU64((u64)c->func->base.id); c->emit("_");
+        c->emitU64((u64)lab); c->emit("(%rip), ");
+        emitXmmReg(c, dphys); c->emitLine("");
         return;
     }
     if (isVRegOperand(src))
@@ -1285,7 +1383,10 @@ pub void loadToXmm(WinEmitCtx* c, IrValue* src, u8 dphys, u32 w)
                 {
                     if ((u8)p != dphys)
                     {
-                        c->emit("\tmovaps "); emitXmmReg(c, (u8)p); c->emit(", ");
+                        /* scalar floats move movss/movsd (upper lanes are
+                         * don't-care for scalars); wider values movaps */
+                        c->emit("\t"); c->emit(w <= 32 ? "movss " : (w <= 64 ? "movsd " : "movaps "));
+                        emitXmmReg(c, (u8)p); c->emit(", ");
                         emitXmmReg(c, dphys); c->emitLine("");
                     }
                 }
@@ -1330,7 +1431,8 @@ pub void storeFromXmm(WinEmitCtx* c, u32 vid, u8 sphys, u32 w)
     {
         if ((u8)r->phys != sphys)
         {
-            c->emit("\tmovaps "); emitXmmReg(c, sphys); c->emit(", ");
+            c->emit("\t"); c->emit(w <= 32 ? "movss " : (w <= 64 ? "movsd " : "movaps "));
+            emitXmmReg(c, sphys); c->emit(", ");
             emitXmmReg(c, (u8)r->phys); c->emitLine("");
         }
         return;

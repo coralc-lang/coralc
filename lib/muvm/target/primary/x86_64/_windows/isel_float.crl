@@ -15,8 +15,10 @@ import core::cchar { cchar };
 use muvm::target::primary::x86_64::_windows::regs;
 use muvm::target::primary::x86_64::_windows::windows { WinArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::_windows::prologue;
+use muvm::target::primary::x86_64::_windows::hostfeat { hostHasFma, hostVecRegBytes };
+use muvm::target::primary::x86_64::_windows::simd { emitVecMovMemPub, emitVecRegPub };
 
-use muvm::target::primary::x86_64::_windows::core { WinEmitCtx, WinVReg, emitByteReg, emitXmmReg, isVRegOperand, loadToReg, loadToXmm, regForWidth, regName, spillOff, storeFromXmm, storeToVReg, vmapFind, xmmDstPhys };
+use muvm::target::primary::x86_64::_windows::core { WinEmitCtx, WinVReg, emitByteReg, emitWordReg, emitXmmReg, isVRegOperand, loadToReg, loadToXmm, regForWidth, regName, spillOff, storeFromXmm, storeToVReg, vmapFind, xmmDstPhys };
 
 pub void iselFArith(WinEmitCtx* c, IrInst* inst, str sop32, str sop64)
 {
@@ -26,7 +28,7 @@ pub void iselFArith(WinEmitCtx* c, IrInst* inst, str sop32, str sop64)
     str sop = w <= 32 ? sop32 : sop64;
     u32 dvid = c->vregFor(&inst->base);
     i32 dp = xmmDstPhys(c, dvid);
-    u8 useX = dp >= 0 ? (u8)dp : regs::XMM15;
+    u8 useX = dp >= 0 ? (u8)dp : regs::XMM_SCRATCH;
 
     if (inst->opcode == IrOpcode::FSqrt)
     {
@@ -82,11 +84,11 @@ pub void iselFArith(WinEmitCtx* c, IrInst* inst, str sop32, str sop64)
     }
     if (!done)
     {
-        if (useX != regs::XMM15)
+        if (useX != regs::XMM_SCRATCH)
         {
-            loadToXmm(c, b, regs::XMM15, w);
+            loadToXmm(c, b, regs::XMM_SCRATCH, w);
             c->emit("\t"); c->emit(sop); c->emit(" ");
-            emitXmmReg(c, regs::XMM15); c->emit(", ");
+            emitXmmReg(c, regs::XMM_SCRATCH); c->emit(", ");
             emitXmmReg(c, useX); c->emitLine("");
         }
         else
@@ -94,7 +96,7 @@ pub void iselFArith(WinEmitCtx* c, IrInst* inst, str sop32, str sop64)
             /* spilled dst: op0 already occupies xmm15 — stage op1 in
              * the second scratch when free, else through the dst's
              * own spill slot (rewritten by the final store) */
-            u8 sx = xmmScratch2(c, regs::XMM15);
+            u8 sx = xmmScratch2(c, regs::XMM_SCRATCH);
             if (sx != 0xFF)
             {
                 loadToXmm(c, b, sx, w);
@@ -133,80 +135,169 @@ pub void iselFArith(WinEmitCtx* c, IrInst* inst, str sop32, str sop64)
     if (dp < 0) storeFromXmm(c, dvid, useX, w);
 }
 
-/* Fma = a*b+c lowered as mul+add (same as fast backend — not fused) */
+/* does any vreg currently claim phys xmm `r` as its home? */
+bool xmmPhysOwned(WinEmitCtx* c, u8 r)
+{
+    for (u32 i = 0; i < c->nvregs; i++)
+        if (c->vregs[i].klass == 1 && c->vregs[i].phys == (i32)r) return true;
+    return false;
+}
+
+/* save xmm `r` below rsp at the target's full vector width — pairs
+ * with fmaXmmRestore. Used when an allocatable xmm must be borrowed
+ * as an FMA staging register. */
+void fmaXmmSave(WinEmitCtx* c, u8 r, u32 nb)
+{
+    c->emit("\tsubq $"); c->emitU64((u64)nb); c->emit(", %rsp\n");
+    emitVecMovMemPub(c, nb); emitVecRegPub(c, r, nb); c->emit(", (%rsp)\n");
+}
+
+void fmaXmmRestore(WinEmitCtx* c, u8 r, u32 nb)
+{
+    emitVecMovMemPub(c, nb); c->emit("(%rsp), "); emitVecRegPub(c, r, nb);
+    c->emitLine("");
+    c->emit("\taddq $"); c->emitU64((u64)nb); c->emit(", %rsp\n");
+}
+
+/* Fma = a*b+c, single rounding. With FMA3 this is one vfmadd231
+ * (the addend stays in dst); without it the IR op lowers to the
+ * libm fma/fmaf call — the same expansion LLVM uses on baseline
+ * x86-64. regalloc treats Fma as a call barrier when the feature
+ * is off (see runRegAlloc / funcHasCalls). */
 pub void iselFma(WinEmitCtx* c, IrInst* inst)
 {
     if (inst->nops < 3) return;
     IrType* bt = inst->base.type;
     u32 w = bt != null ? bt->width : 64;
-    str ms = w <= 32 ? "mulss" : "mulsd";
-    str asop = w <= 32 ? "addss" : "addsd";
     u32 dvid = c->vregFor(&inst->base);
     i32 dp = xmmDstPhys(c, dvid);
-    u8 useX = dp >= 0 ? (u8)dp : regs::XMM15;
-    IrValue*[3] ops = { inst->ops[0], inst->ops[1], inst->ops[2] };
-    str[2] sops = { ms, asop };
-    for (u32 i = 0; i < 3; i++)
+
+    if (!hostHasFma())
     {
-        if (i == 0) { loadToXmm(c, ops[0], useX, w); continue; }
-        IrValue* v = ops[i];
-        i32 bvid = isVRegOperand(v) ? vmapFind(&c->vmap, v) : -1;
-        WinVReg* br = bvid >= 0 ? &c->vregs[(usize)bvid] : null;
-        str sop = sops[i - 1];
-        if (br != null && br->klass == 1)
+        /* libcall: args through xmm0-2 — stage via stack slots so
+         * operand homes aliasing the arg regs cannot corrupt the
+         * parallel copy (same hazard class as phi/arg moves) */
+        str sym = w <= 32 ? "fmaf" : "fma";
+        c->memClear();
+        c->emit("\tsubq $48, %rsp\n");
+        for (u32 t = 0; t < 3; t++)
         {
-            i32 bp = (i32)br->phys;
-            if (bp >= 0)
+            loadToXmm(c, inst->ops[t], regs::XMM_SCRATCH, w);
+            c->emit("\tmovups "); emitXmmReg(c, regs::XMM_SCRATCH); c->emit(", ");
+            c->emitU64((u64)(t * 16)); c->emit("(%rsp)\n");
+        }
+        for (u32 t = 0; t < 3; t++)
+        {
+            c->emit(w <= 32 ? "\tmovss " : "\tmovsd ");
+            c->emitU64((u64)(t * 16)); c->emit("(%rsp), ");
+            emitXmmReg(c, (u8)t); c->emitLine("");
+        }
+        c->emit("\tcall "); c->emit(sym); c->emit("@PLT\n");
+        if (dp >= 0)
+        {
+            if (dp != 0)
             {
-                c->emit("\t"); c->emit(sop); c->emit(" ");
-                emitXmmReg(c, (u8)bp); c->emit(", ");
-                emitXmmReg(c, useX); c->emitLine("");
-                continue;
-            }
-            if (br->slot >= 0)
-            {
-                c->emit("\t"); c->emit(sop); c->emit(" -");
-                c->emitI64((i64)spillOff(c, br->slot)); c->emit("(%rbp), ");
-                emitXmmReg(c, useX); c->emitLine("");
-                continue;
+                c->emit("\tmovaps "); emitXmmReg(c, 0); c->emit(", ");
+                emitXmmReg(c, (u8)dp); c->emitLine("");
             }
         }
-        /* operand needs staging — never stage into the accumulator
-         * itself (xmm15 when the dst is spilled) */
-        u8 st = useX == regs::XMM15 ? xmmScratch2(c, regs::XMM15) : regs::XMM15;
-        if (st != 0xFF)
+        else storeFromXmm(c, dvid, 0, w);
+        c->emit("\taddq $48, %rsp\n");
+        return;
+    }
+
+    /* fused path: dst = a*b + c. vfmadd231 keeps the addend in dst:
+     *   vfmadd231s{sd} srcB, srcA, dst   ->   dst = a*b + dst
+     * One multiplicand may be a memory operand (the first AT&T
+     * slot); everything else must be in xmm regs. */
+    str ss = w <= 32 ? "ss" : "sd";
+    u8 workX = dp >= 0 ? (u8)dp : regs::XMM_SCRATCH;
+    loadToXmm(c, inst->ops[2], workX, w);
+
+    IrValue* va = inst->ops[0];
+    IrValue* vb = inst->ops[1];
+    i32[2] pp; i32[2] mm; bool[2] oth;
+    IrValue*[2] vs = { va, vb };
+    for (u32 t = 0; t < 2; t++)
+    {
+        IrValue* v = vs[t];
+        i32 vid = isVRegOperand(v) ? vmapFind(&c->vmap, v) : -1;
+        WinVReg* r = vid >= 0 ? &c->vregs[(usize)vid] : null;
+        pp[t] = -1; mm[t] = -1; oth[t] = true;
+        if (r != null && r->klass == 1)
         {
-            loadToXmm(c, v, st, w);
-            c->emit("\t"); c->emit(sop); c->emit(" ");
-            emitXmmReg(c, st); c->emit(", ");
-            emitXmmReg(c, useX); c->emitLine("");
-        }
-        else if (v->kind == IrValueKind::ConstFloat ||
-                 v->kind == IrValueKind::ConstInt)
-        {
-            /* const bits via r10 into the dst slot, read as mem op */
-            i32 dslot = (i32)c->vregs[(usize)dvid].slot;
-            c->emit("\tmovq $"); c->emitU64(v->valData); c->emit(", %r10\n");
-            c->emit("\tmovq %r10, -"); c->emitI64((i64)spillOff(c, dslot));
-            c->emit("(%rbp)\n");
-            c->emit("\t"); c->emit(sop); c->emit(" -");
-            c->emitI64((i64)spillOff(c, dslot)); c->emit("(%rbp), ");
-            emitXmmReg(c, useX); c->emitLine("");
-        }
-        else
-        {
-            /* borrow xmm14 with a stack save */
-            c->emitLine("\tsubq $16, %rsp");
-            c->emitLine("\tmovdqu %xmm14, (%rsp)");
-            loadToXmm(c, v, 14, w);
-            c->emit("\t"); c->emit(sop); c->emit(" ");
-            emitXmmReg(c, 14); c->emit(", ");
-            emitXmmReg(c, useX); c->emitLine("");
-            c->emitLine("\tmovdqu (%rsp), %xmm14");
-            c->emitLine("\taddq $16, %rsp");
+            if (r->phys >= 0 && (u8)r->phys != workX)
+            { pp[t] = r->phys; oth[t] = false; }
+            else if (r->phys < 0 && r->slot >= 0)
+            { mm[t] = spillOff(c, r->slot); oth[t] = false; }
         }
     }
-    if (dp < 0) storeFromXmm(c, dvid, useX, w);
+    /* at most one memory operand: demote the second spilled source */
+    i32 useMem = -1;
+    if (mm[0] >= 0 && mm[1] >= 0) { useMem = 0; oth[1] = true; }
+    else if (mm[0] >= 0) useMem = 0;
+    else if (mm[1] >= 0) useMem = 1;
+
+    /* staging regs for OTHER sources: xmm15 first (never a vreg
+     * home), then allocatable xmms — borrowed ones are saved and
+     * restored around the vfmadd */
+    u8[2] sx = { 0xFF, 0xFF };
+    u8[4] bor; u32 nbor = 0;
+    u32 nb = hostVecRegBytes();
+    for (u32 t = 0; t < 2; t++)
+    {
+        if (pp[t] >= 0 || (i32)t == useMem) continue;
+        u8 s = 0xFF;
+        bool blocked15 = workX == regs::XMM_SCRATCH ||
+            (pp[t ^ 1] == (i32)regs::XMM_SCRATCH) || sx[t ^ 1] == regs::XMM_SCRATCH;
+        if (!blocked15) s = regs::XMM_SCRATCH;
+        else
+        {
+            for (i32 r = 14; r >= 0 && s == 0xFF; r--)
+            {
+                u8 cr = (u8)r;
+                if (cr == workX || (pp[0] == (i32)cr) || (pp[1] == (i32)cr) ||
+                    sx[0] == cr || sx[1] == cr) continue;
+                if (!xmmPhysOwned(c, cr)) { s = cr; break; }
+                if (nbor < 4)
+                {
+                    fmaXmmSave(c, cr, nb);
+                    bor[nbor++] = cr;
+                    s = cr;
+                    break;
+                }
+            }
+        }
+        if (s == 0xFF)
+        {
+            c->emit("\t# isel: fma needs xmm scratch\n");
+            c->emit("\tud2\n");
+            return;
+        }
+        sx[t] = s;
+        loadToXmm(c, vs[t], s, w);
+    }
+
+    if (useMem >= 0)
+    {
+        u32 other = 1u - (u32)useMem;
+        c->emit("\tvfmadd231"); c->emit(ss); c->emit(" -");
+        c->emitI64((i64)mm[useMem]); c->emit("(%rbp), ");
+        i32 or_ = pp[other] >= 0 ? pp[other] : (i32)sx[other];
+        emitXmmReg(c, (u8)or_); c->emit(", ");
+        emitXmmReg(c, workX); c->emitLine("");
+    }
+    else
+    {
+        i32 r1 = pp[1] >= 0 ? pp[1] : (i32)sx[1];
+        i32 r0 = pp[0] >= 0 ? pp[0] : (i32)sx[0];
+        c->emit("\tvfmadd231"); c->emit(ss); c->emit(" ");
+        emitXmmReg(c, (u8)r1); c->emit(", ");
+        emitXmmReg(c, (u8)r0); c->emit(", ");
+        emitXmmReg(c, workX); c->emitLine("");
+    }
+    for (u32 q = nbor; q-- > 0; ) fmaXmmRestore(c, bor[q], nb);
+    if (dp < 0) storeFromXmm(c, dvid, workX, w);
 }
 
 /* FAbs: clear the sign bit in the raw fp bits via gpr btr */
@@ -217,7 +308,7 @@ pub void iselFAbs(WinEmitCtx* c, IrInst* inst)
     u32 w = bt != null ? bt->width : 64;
     u32 dvid = c->vregFor(&inst->base);
     i32 dp = xmmDstPhys(c, dvid);
-    u8 useX = dp >= 0 ? (u8)dp : regs::XMM15;
+    u8 useX = dp >= 0 ? (u8)dp : regs::XMM_SCRATCH;
     loadToXmm(c, inst->ops[0], useX, w);
     u8 g = regs::SCRATCH_A;
     if (w <= 32)
@@ -250,7 +341,7 @@ pub void iselFCmp(WinEmitCtx* c, IrInst* inst)
     u32 dvid = c->vregFor(&inst->base);
     i32 dp = (i32)c->vregs[(usize)dvid].phys;
     u8 useR = dp >= 0 ? (u8)dp : regs::SCRATCH_A;
-    u8 useX = regs::XMM15;
+    u8 useX = regs::XMM_SCRATCH;
     /* a into an xmm: its own phys when available, else scratch */
     i32 avid = isVRegOperand(a) ? vmapFind(&c->vmap, a) : -1;
     i32 ap = avid >= 0 ? (i32)c->vregs[(usize)avid].phys : -1;
@@ -280,7 +371,7 @@ pub void iselFCmp(WinEmitCtx* c, IrInst* inst)
         bx = xmmScratch2(c, useX);
         if (bx == 0xFF)
         {
-            c->emit("\t# isel: fcmp needs second xmm scratch\n");
+            c->emitLine("\tud2\t# fcmp: no second xmm scratch");
             return;
         }
         loadToXmm(c, b, bx, w);
@@ -329,15 +420,14 @@ pub void iselFCmp(WinEmitCtx* c, IrInst* inst)
     if (dp < 0) storeToVReg(c, dvid, useR, 32);
 }
 
-/* second scratch xmm: xmm15 when not `avoid`. xmm14 is NOT usable
- * here — Win64 xmm6-15 are callee-saved and only xmm15 gets the
- * prologue save (saveXmm15); xmm14 is also outside XMM_ALLOC_ORDER
- * so no live-range check can ever clear it. Callers must take their
+/* second scratch xmm: XMM_SCRATCH (volatile xmm5) when it is not
+ * `avoid`. There is no second volatile xmm on Win64 — xmm0-4 are
+ * allocatable, xmm6-15 callee-saved — so callers must take their
  * no-scratch fallback (const->dst-slot mem operand, or the inline
  * xmm14 stack save/restore which preserves it correctly). */
 pub u8 xmmScratch2(WinEmitCtx* c, u8 avoid)
 {
-    if (avoid != regs::XMM15) return regs::XMM15;
+    if (avoid != regs::XMM_SCRATCH) return regs::XMM_SCRATCH;
     (void)c;
     return 0xFF;
 }
@@ -359,7 +449,7 @@ pub void iselFCast(WinEmitCtx* c, IrInst* inst)
         {
             /* f64<->f32 through xmm; dst is xmm-class */
             i32 dp = xmmDstPhys(c, dvid);
-            u8 useX = dp >= 0 ? (u8)dp : regs::XMM15;
+            u8 useX = dp >= 0 ? (u8)dp : regs::XMM_SCRATCH;
             str cvt = inst->opcode == IrOpcode::FpTrunc ? "cvtsd2ss " : "cvtss2sd ";
             /* src into xmm: prefer direct reg form when possible */
             i32 sv = isVRegOperand(src) ? vmapFind(&c->vmap, src) : -1;
@@ -380,13 +470,36 @@ pub void iselFCast(WinEmitCtx* c, IrInst* inst)
         IrOpcode::SiToFp | IrOpcode::UiToFp =>
         {
             i32 dp = xmmDstPhys(c, dvid);
-            u8 useX = dp >= 0 ? (u8)dp : regs::XMM15;
+            u8 useX = dp >= 0 ? (u8)dp : regs::XMM_SCRATCH;
             bool toF32 = dw <= 32;
+            bool uns = inst->opcode == IrOpcode::UiToFp;
             str cvt = toF32 ? "cvtsi2ss " : "cvtsi2sd ";
             str adds = toF32 ? "addss " : "addsd ";
             u8 g = regs::SCRATCH_A;
             loadToReg(c, src, g, sw);
-            if (inst->opcode == IrOpcode::UiToFp && sw > 32)
+            /* canonicalize narrow ints before the float convert:
+             * signed sources sign-extend, unsigned sources zero-extend.
+             * Without this sitofp i8 -1 reads the zero-extended 255. */
+            if (sw <= 8)
+            {
+                c->emit(uns ? "\tmovzbl " : "\tmovsbl "); emitByteReg(c, g);
+                c->emit(", "); c->emit(regForWidth(g, 32)); c->emitLine("");
+            }
+            else if (sw <= 16)
+            {
+                c->emit(uns ? "\tmovzwl " : "\tmovswl "); emitWordReg(c, g);
+                c->emit(", "); c->emit(regForWidth(g, 32)); c->emitLine("");
+            }
+            if (uns && sw == 32)
+            {
+                /* u32 is already zero-extended in r10; convert as signed
+                 * i64 so values >= 2^31 do not become negative */
+                c->emit("\t"); c->emit(cvt); c->emit(regName(g));
+                c->emit(", "); emitXmmReg(c, useX); c->emitLine("");
+                if (dp < 0) storeFromXmm(c, dvid, useX, dw);
+                return;
+            }
+            if (uns && sw > 32)
             {
                 /* (v>>1)*2 + (v&1): both halves fit in signed i64 */
                 u8 bx = xmmScratch2(c, useX);
@@ -420,7 +533,7 @@ pub void iselFCast(WinEmitCtx* c, IrInst* inst)
             i32 dp = (i32)c->vregs[(usize)dvid].phys;
             u8 useR = dp >= 0 ? (u8)dp : regs::SCRATCH_A;
             bool fromF32 = sw <= 32;
-            u8 useX = regs::XMM15;
+            u8 useX = regs::XMM_SCRATCH;
             loadToXmm(c, src, useX, sw);
             c->emit("\tcvtt"); c->emit(fromF32 ? "ss" : "sd"); c->emit("2si ");
             emitXmmReg(c, useX); c->emit(", ");

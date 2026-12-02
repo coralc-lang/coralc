@@ -13,11 +13,11 @@ import platform::libc { snprintf };
 import core::cchar { cchar };
 
 use muvm::target::primary::x86_64::_windows::regs;
-use muvm::target::primary::x86_64::_windows::windows { WinArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
+use muvm::target::primary::x86_64::_windows::windows { WinArgClass, classifyArg, typeSizeBytes, typeIsSse, argStackFootprint, sseArgMoveBytes, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::_windows::prologue;
 
-use muvm::target::primary::x86_64::_windows::core { WinEmitCtx, allocaOffOf, argRegPhys, asmSymName, emitXmmReg, framelessAlignSub, isVRegOperand, loadToReg, loadToXmm, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
-use muvm::target::primary::x86_64::_windows::simd { simdLoadVec };
+use muvm::target::primary::x86_64::_windows::core { WinEmitCtx, WinVReg, allocaOffOf, argRegPhys, asmSymName, emitXmmReg, framelessAlignSub, intSfx, isVRegOperand, loadToReg, loadToXmm, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
+use muvm::target::primary::x86_64::_windows::simd { simdLoadVec, simdLoadVecW, emitVecMovMemPub, emitVecRegPub, simdMoveRegRegPub };
 
 /* Win64: every call reserves 32B of shadow space at rsp+0 (the
  * callee may home rcx/rdx/r8/r9 there); stack args start at +32. */
@@ -45,6 +45,92 @@ pub void emitIntStackArg(WinEmitCtx* c, IrValue* av, u32 off)
     c->emit("\tmovq %r10, "); c->emitI64((i64)off); c->emit("(%rsp)\n");
 }
 
+/* load an SSE-class call arg into xmm `dst` at its proper width:
+ * vectors move their full width (16/32/64B), scalar floats movss/
+ * movsd. Handles phys homes, spill slots, constants and globals. */
+pub void loadXmmArg(WinEmitCtx* c, IrValue* av, u8 dst)
+{
+    if (av != null && av->type != null &&
+        av->type->kind == IrTypeKind::Vector)
+    {
+        u32 nb = typeSizeBytes(av->type);
+        if (nb > 64)
+        {
+            c->emit("\t# isel: vector arg wider than 64B unsupported\n");
+            return;
+        }
+        simdLoadVecW(c, av, dst, nb);
+        return;
+    }
+    loadToXmm(c, av, dst,
+              av != null && av->type != null && av->type->width <= 32
+              ? 32 : 64);
+}
+
+/* store one SSE-class stack arg at `off(%rsp)`. Phys-xmm sources
+ * store straight to memory; everything else stages through xmm15
+ * (free here — stack args are emitted before the reg parallel copy
+ * touches the scratches). */
+pub void emitSseStackArg(WinEmitCtx* c, IrValue* av, u32 off)
+{
+    u32 mvb = sseArgMoveBytes(av);
+    u8 srcX = regs::XMM_SCRATCH;
+    bool direct = false;
+    if (isVRegOperand(av))
+    {
+        i32 vid = vmapFind(&c->vmap, av);
+        if (vid >= 0)
+        {
+            WinVReg* r = &c->vregs[(usize)vid];
+            if (r->klass == 1 && r->phys >= 0)
+            {
+                srcX = (u8)r->phys;
+                direct = true;
+            }
+        }
+    }
+    if (!direct) loadXmmArg(c, av, regs::XMM_SCRATCH);
+    if (mvb <= 4)
+    {
+        c->emit("\tmovss "); emitXmmReg(c, srcX); c->emit(", ");
+        c->emitI64((i64)off); c->emit("(%rsp)\n");
+    }
+    else if (mvb <= 8)
+    {
+        c->emit("\tmovsd "); emitXmmReg(c, srcX); c->emit(", ");
+        c->emitI64((i64)off); c->emit("(%rsp)\n");
+    }
+    else
+    {
+        emitVecMovMemPub(c, mvb);
+        emitVecRegPub(c, srcX, mvb); c->emit(", ");
+        c->emitI64((i64)off); c->emit("(%rsp)\n");
+    }
+}
+
+/* emit one register-class call copy: arg value -> its ABI reg.
+ * k: 0 = int arg reg (dstI = reg index), 1 = xmm arg reg. */
+pub void emitCallArgCopy(WinEmitCtx* c, u8 k, u8 dstI, IrValue* av)
+{
+    if (k == 0)
+        loadToReg(c, av, argRegPhys(dstI), 64);
+    else
+        loadXmmArg(c, av, dstI);
+}
+
+/* phys token of a call-arg source for parallel-copy conflict
+ * checks: bare gpr phys, 0x100+xmm phys, -1 = anything else
+ * (const/global/spilled — unclobberable, never blocks) */
+pub i32 callArgSrcTok(WinEmitCtx* c, IrValue* av)
+{
+    if (!isVRegOperand(av)) return -1;
+    i32 vid = vmapFind(&c->vmap, av);
+    if (vid < 0) return -1;
+    WinVReg* r = &c->vregs[(usize)vid];
+    if (r->phys < 0) return -1;
+    return r->klass == 1 ? 0x100 + r->phys : (i32)r->phys;
+}
+
 /* phys home of an indirect call target vreg, -1 when not register-
  * resident (const, symbol, spilled, unmapped) */
 i32 callTargetPhys(WinEmitCtx* c, IrValue* fv)
@@ -56,7 +142,7 @@ i32 callTargetPhys(WinEmitCtx* c, IrValue* fv)
 }
 
 /* would writing the ABI arg regs / r10 scratch clobber phys `p`?
- * `sret` adds rcx: the hidden aggregate-return pointer is written
+ * `sret` adds rdi: the hidden aggregate-return pointer is written
  * there just before the call. */
 bool callTargetCollides(i32 p, u8* dstK, u8* dstI, u32 nargs, bool sret)
 {
@@ -116,12 +202,6 @@ void emitJmpTarget(WinEmitCtx* c, IrValue* fv, str fname)
  * callee-saved regs, never arg regs or caller-saved temps. */
 pub void emitSibcallTail(WinEmitCtx* c, IrValue* fv, str fname)
 {
-    /* restore the saved xmm15 before unwinding — the callee inherits
-     * our caller's xmm15 expectation */
-    if (c->saveXmm15)
-    {
-        c->emit("\tmovdqa 0(%rsp), %xmm15\n");
-    }
     if (!useRbpFrame(c))
     {
         i64 sub = framelessAlignSub(c);
@@ -158,7 +238,7 @@ pub void emitSibcallTail(WinEmitCtx* c, IrValue* fv, str fname)
     emitJmpTarget(c, fv, fname);
 }
 
-/* hidden sret destination -> first int arg reg (rcx) for a call about to execute. A
+/* hidden sret destination -> rdi for a call about to execute. A
  * tail call forwards our own incoming sret pointer (the result
  * belongs to our caller's slot); a normal call uses the result
  * slot pre-scanned for this inst. */
@@ -266,7 +346,7 @@ pub void iselCall(WinEmitCtx* c, IrInst* inst)
         return;
     }
 
-    /* aggregate result: >16B goes through a hidden pointer in rcx
+    /* aggregate result: >16B goes through a hidden pointer in rdi
      * (sret), shifting every integer arg one register down; <=16B
      * comes back in rax:rdx and is staged by emitCallResult. */
     IrType* rt = inst->base.type;
@@ -277,14 +357,16 @@ pub void iselCall(WinEmitCtx* c, IrInst* inst)
     u32 retSz = aggRet ? typeSizeBytes(rt) : 0;
     bool callSret = aggRet && retSz > 16;
 
-    /* classify each arg; int->rcx rdx r8 r9, sse->xmm0-3, overflow->stack */
+    /* classify each arg; int->rdi..r9, sse->xmm0-7, overflow->stack.
+     * Stack offsets accumulate argStackFootprint so the callee's
+     * emitArgMoves computes byte-identical offsets (B2). */
     WinArgClass* cls = alloc<WinArgClass>(32);
-    u8* dstK = alloc<u8>(32);    /* 0=int reg idx, 1=xmm reg idx, 2=stack slot idx */
+    u8* dstK = alloc<u8>(32);    /* 0=int reg idx, 1=xmm reg idx, 2=stack */
     u8* dstI = alloc<u8>(32);
-    u32 nInt = 0;
+    u32* dstOff = alloc<u32>(32); /* stack byte offset (dstK==2 only) */
     u32 nextI = callSret ? 1 : 0;
     u32 nXmm = 0;
-    u32 nStack = 0;
+    u32 stkBytes = 0;
     for (u32 i = 0; i < nargs; i++)
     {
         IrValue* av = inst->ops[i + 1];
@@ -292,16 +374,17 @@ pub void iselCall(WinEmitCtx* c, IrInst* inst)
         cls[i] = cl;
         if (cl == WinArgClass::INTEGER)
         {
-            if (nextI < INT_ARG_REGS) { dstK[i] = 0; dstI[i] = (u8)nextI; nextI++; nInt++; }
-            else { dstK[i] = 2; dstI[i] = (u8)nStack; nStack++; }
+            if (nextI < INT_ARG_REGS) { dstK[i] = 0; dstI[i] = (u8)nextI; nextI++; }
+            else { dstK[i] = 2; dstOff[i] = stkBytes; stkBytes += argStackFootprint(av); }
         }
         else if (cl == WinArgClass::SSE)
         {
             if (nXmm < SSE_ARG_REGS) { dstK[i] = 1; dstI[i] = (u8)nXmm; nXmm++; }
-            else { dstK[i] = 2; dstI[i] = (u8)nStack; nStack++; }
+            else { dstK[i] = 2; dstOff[i] = stkBytes; stkBytes += argStackFootprint(av); }
         }
-        else { dstK[i] = 2; dstI[i] = (u8)nStack; nStack++; }
+        else { dstK[i] = 2; dstOff[i] = stkBytes; stkBytes += argStackFootprint(av); }
     }
+    u32 nStack = stkBytes; /* kept for the sibcall gate + stash slot */
 
     /* sibcall: tail/musttail-marked direct call with no stack args.
      * Stack-arg tail calls fall back to a normal call (still correct,
@@ -320,222 +403,204 @@ pub void iselCall(WinEmitCtx* c, IrInst* inst)
         IrInst* u = inst->base.users[ui];
         if (u == null || u->opcode != IrOpcode::Ret) { tailPos = false; break; }
     }
+    bool musttail = (inst->flags & INST_FLAG_MUSTTAIL) != 0;
     bool sib = c->naked == 0 && nStack == 0 && retMatch && tailPos &&
         fv->kind == IrValueKind::Func &&
         (inst->flags & (INST_FLAG_TAIL | INST_FLAG_MUSTTAIL)) != 0;
 
-    /* fast path: no SSE args -> store stack args first, then move the
-     * <=6 integer arg regs directly in a parallel-copy-safe order.
-     * Falls back to the temp-stack path if the order has a cycle. */
-    bool direct = (nXmm == 0);
-    u8[6] dOrder;
-    u32 dN = 0;
-    u8[6] emDst;
-    IrValue*[6] emSrc;
-    if (direct)
+    /* musttail is a contract, not a hint (LLVM parity): the callee
+     * signature must equal ours and the call must actually sibcall.
+     * Anything else is a hard error — a plain `tail` may degrade to a
+     * normal call silently. */
+    if (musttail)
     {
-        u8[6] dmDst;
-        i32[6] dmPhys;
-        u8[6] dmDone;
-        u32 dn = 0;
-        u32 en = 0;
-        for (u32 i = 0; i < nargs; i++)
+        bool protoMatch = nargs == c->func->nparams &&
+            (nargs == 0 || c->func->paramTypes != null);
+        if (protoMatch)
         {
-            if (dstK[i] != 0) continue;
-            u8 dp2 = argRegPhys(dstI[i]);
-            IrValue* av = inst->ops[i + 1];
-            emDst[en] = dp2;
-            emSrc[en] = av;
-            en++;
-            if (dn < INT_ARG_REGS)
+            for (u32 pi = 0; pi < nargs; pi++)
             {
-                dmDst[dn] = dp2;
-                dmPhys[dn] = callArgSrcPhys(c, av);
-                dmDone[dn] = 0;
-                dn++;
+                IrType* at = inst->ops[pi + 1] != null ? inst->ops[pi + 1]->type : null;
+                IrType* pt = c->func->paramTypes[pi];
+                if (at == null || pt == null || at->kind != pt->kind ||
+                    typeSizeBytes(at) != typeSizeBytes(pt) ||
+                    (at->kind == IrTypeKind::Int || at->kind == IrTypeKind::Float) &&
+                    at->width != pt->width)
+                {
+                    protoMatch = false;
+                    break;
+                }
             }
         }
-        u32 dRem = dn;
-        bool ok = true;
-        while (dRem > 0 && ok)
+        if (!sib || !protoMatch)
         {
-            bool prog = false;
-            for (u32 t = 0; t < dn; t++)
-            {
-                if (dmDone[t]) continue;
-                if ((i32)dmDst[t] == dmPhys[t]) { dmDone[t] = 1; dRem--; prog = true; continue; }
-                bool blocked = false;
-                for (u32 u = 0; u < dn; u++)
-                    if (!dmDone[u] && dmPhys[u] == (i32)dmDst[t]) { blocked = true; break; }
-                if (!blocked) { dOrder[dN++] = (u8)t; dmDone[t] = 1; dRem--; prog = true; }
-            }
-            if (!prog) ok = false;
-        }
-        if (!ok || en != dn) direct = false;
-        else
-        {
-            /* indirect callee vreg homed in a phys reg the arg setup
-             * clobbers (r10 scratch or an int arg reg): stash it in an
-             * outgoing slot before args are written, reload into r10
-             * after. Spilled homes (rbp slots) need nothing. */
-            i32 fvPhys = callTargetPhys(c, fv);
-            bool fvSlot = indirect && fvPhys >= 0 &&
-                callTargetCollides(fvPhys, dstK, dstI, nargs, callSret);
-            u32 fvOff = CALL_SHADOW + nStack * 8;
-            u32 dSub = CALL_SHADOW + (nStack + (fvSlot ? 1 : 0)) * 8;
-            if (dSub > 0 && (dSub % 16) == 8) dSub += 8;
-            if (dSub > 0)
-            {
-                c->emit("\tsubq $"); c->emitI64((i64)dSub); c->emit(", %rsp\n");
-            }
-            if (fvSlot) emitFvStash(c, fvPhys, fvOff);
-            for (u32 i = 0; i < nargs; i++)
-                if (dstK[i] == 2) emitIntStackArg(c, inst->ops[i + 1], CALL_SHADOW + (u32)dstI[i] * 8);
-            for (u32 oi = 0; oi < dN; oi++)
-                loadToReg(c, emSrc[dOrder[oi]], emDst[dOrder[oi]], 64);
-            IrType* fty2 = fv->kind == IrValueKind::Func ? ((IrFunc*)fv)->base.type : null;
-            if (fty2 != null && fty2->isVararg)
-            {
-                c->emit("\tmovb $0, %al\n");
-            }
-            if (sib)
-            {
-                /* undo the outgoing-arg sub first: emitSibcallTail
-                 * recomputes rsp from rbp (or pops callee regs in the
-                 * frameless path), so the shadow area must be gone */
-                if (dSub > 0)
-                {
-                    c->emit("\taddq $"); c->emitI64((i64)dSub); c->emit(", %rsp\n");
-                }
-                if (callSret) emitSretPtr(c, inst, true);
-                emitSibcallTail(c, fv, fname);
-            }
-            else
-            {
-                /* indirect target staged last: arg moves may have used
-                 * r10 as scratch, so the callee address goes in only now */
-                if (indirect) emitIndirectTarget(c, fv, fvSlot, fvOff);
-                if (callSret) emitSretPtr(c, inst, false);
-                emitCallTarget(c, fv, fname);
-                if (dSub > 0)
-                {
-                    c->emit("\taddq $"); c->emitI64((i64)dSub); c->emit(", %rsp\n");
-                }
-                emitCallResult(c, inst);
-            }
-            dealloc<WinArgClass>(cls);
-            dealloc<u8>(dstK);
-            dealloc<u8>(dstI);
-            return;
+            c->emit("\t.error \"musttail call cannot be lowered to a sibcall\"\n");
         }
     }
 
-    /* temp slots for reg-class args live above the stack args:
-     * the 32B shadow space sits at rsp+0..31, stack args at
-     * rsp+32.., temps above those. Total area padded to 16B. An
-     * indirect callee homed in a phys reg the setup clobbers gets
-     * one more slot for its stash (written before phase 1, which
-     * uses r10 as scratch). */
+    /* unified arg setup (B1): stack args go straight to their final
+     * rsp slots first — pure memory writes while r10/xmm15 are still
+     * free — then register args resolve as ONE parallel copy across
+     * both register files. Wait edges run on phys tokens exactly like
+     * phi copies: a copy may emit once no pending copy still reads
+     * its destination register; cycles break through r10 (gpr) or
+     * xmm15 (xmm), and through nothing at all when the cycle head's
+     * source is unclobberable (spilled/const — emit it last). */
+
+    /* indirect callee vreg homed in a phys reg the arg setup
+     * clobbers (r10 scratch or an arg reg): stash it in a slot after
+     * the stack args, reload into r10 after the copies. */
     i32 fvPhys = callTargetPhys(c, fv);
     bool fvSlot = indirect && fvPhys >= 0 &&
         callTargetCollides(fvPhys, dstK, dstI, nargs, callSret);
-    u32 nTemp = nInt + nXmm;
-    u32 fvOff = CALL_SHADOW + (nStack + nTemp) * 8;
-    u32 totalSlots = nStack + nTemp + (fvSlot ? 1 : 0);
-    u32 subBytes = CALL_SHADOW + totalSlots * 8;
-    if (subBytes > 0 && (subBytes % 16) == 8) subBytes += 8;
+    u32 fvOff = CALL_SHADOW + stkBytes;
+    u32 subBytes = CALL_SHADOW + stkBytes + (fvSlot ? 8 : 0);
+    subBytes = (subBytes + 15) / 16 * 16;
     if (subBytes > 0)
     {
         c->emit("\tsubq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
     }
     if (fvSlot) emitFvStash(c, fvPhys, fvOff);
 
-    /* phase 1: evaluate every arg into its temp/final slot */
-    u32 ti = 0;
+    /* stack args -> final slots (memory dsts never join cycles) */
     for (u32 i = 0; i < nargs; i++)
     {
+        if (dstK[i] != 2) continue;
         IrValue* av = inst->ops[i + 1];
-        u32 off;
-        if (dstK[i] == 2) off = CALL_SHADOW + (u32)dstI[i] * 8;
-        else { off = CALL_SHADOW + (nStack + ti) * 8; ti++; }
-        if (cls[i] == WinArgClass::SSE)
-        {
-            /* xmm value -> 16B temp; use xmm15 scratch for spilled
-             * and for scalar fp constants (materialized via r10) */
-            i32 vid = isVRegOperand(av) ? vmapFind(&c->vmap, av) : -1;
-            u32 sz = av != null && av->type != null ? typeSizeBytes(av->type) : 8;
-            bool viaX15 = false;
-            if (vid < 0 && av != null && av->type != null &&
-                av->type->kind != IrTypeKind::Vector &&
-                (av->kind == IrValueKind::ConstFloat ||
-                 av->kind == IrValueKind::ConstInt))
-            {
-                loadToXmm(c, av, regs::XMM15,
-                          av->type->width <= 32 ? 32 : 64);
-                viaX15 = true;
-            }
-            if (vid < 0 && !viaX15)
-            {
-                c->emit("# isel: sse const arg unsupported\n");
-                continue;
-            }
-            /* slot stride is 8B: a 16B movups would clobber the
-             * neighbouring arg's slot — match the arg's width.
-             * Every source is an xmm reg: spilled vregs stage through
-             * xmm15 first — a direct spill->arg-slot move is mem->mem
-             * (illegal). */
-            u8 srcX;
-            if (viaX15) srcX = regs::XMM15;
-            else if (vid >= 0 && c->vregs[(usize)vid].phys >= 0)
-                srcX = (u8)c->vregs[(usize)vid].phys;
-            else
-            {
-                if (sz > 8) simdLoadVec(c, av, regs::XMM15);
-                else loadToXmm(c, av, regs::XMM15,
-                               av->type != null && av->type->width <= 32 ? 32 : 64);
-                srcX = regs::XMM15;
-            }
-            c->emit(sz <= 4 ? "\tmovss " : (sz <= 8 ? "\tmovsd " : "\tmovups "));
-            emitXmmReg(c, srcX);
-            c->emit(", "); c->emitI64((i64)off); c->emit("(%rsp)\n");
-        }
-        else
-        {
-            if (av != null && av->kind == IrValueKind::ConstInt &&
-                (av->valData >> 32) == 0)
-            {
-                c->emit("\tmovq $"); c->emitU64(av->valData); c->emit(", ");
-                c->emitI64((i64)off); c->emit("(%rsp)\n");
-            }
-            else
-            {
-                loadToReg(c, av, regs::SCRATCH_A, 64);
-                c->emit("\tmovq %r10, "); c->emitI64((i64)off); c->emit("(%rsp)\n");
-            }
-        }
+        if (cls[i] == WinArgClass::SSE) emitSseStackArg(c, av, CALL_SHADOW + dstOff[i]);
+        else emitIntStackArg(c, av, CALL_SHADOW + dstOff[i]);
     }
 
-    /* phase 2: temps -> ABI registers */
-    ti = 0;
+    /* register args -> ABI regs, parallel copy */
+    u32 nr = 0;
     for (u32 i = 0; i < nargs; i++)
+        if (dstK[i] <= 1) nr++;
+    if (nr > 0)
     {
-        if (dstK[i] == 2) continue;
-        u32 off = CALL_SHADOW + (nStack + ti) * 8;
-        ti++;
-        if (dstK[i] == 0)
+        u8* rk = alloc<u8>((usize)nr);
+        u8* ri = alloc<u8>((usize)nr);
+        IrValue** rav = alloc<IrValue*>((usize)nr);
+        i32* stok = alloc<i32>((usize)nr);
+        i32* dtok = alloc<i32>((usize)nr);
+        u8* done = alloc<u8>((usize)nr);
+        u8* mark = alloc<u8>((usize)nr);
+        u32* cyc = alloc<u32>((usize)nr);
+        u32 m = 0;
+        for (u32 i = 0; i < nargs; i++)
         {
-            c->emit("\tmovq "); c->emitI64((i64)off); c->emit("(%rsp), ");
-            c->emit(regName(argRegPhys(dstI[i]))); c->emitLine("");
+            if (dstK[i] > 1) continue;
+            IrValue* av = inst->ops[i + 1];
+            rk[m] = dstK[i]; ri[m] = dstI[i]; rav[m] = av;
+            stok[m] = callArgSrcTok(c, av);
+            dtok[m] = dstK[i] == 0 ? (i32)argRegPhys(dstI[i])
+                                   : 0x100 + (i32)dstI[i];
+            done[m] = 0; mark[m] = 0; m++;
         }
-        else
+        u32 rem = nr;
+        while (rem > 0)
         {
-            IrValue* av2 = inst->ops[i + 1];
-            u32 asz = av2 != null && av2->type != null
-                ? typeSizeBytes(av2->type) : 8;
-            c->emit(asz <= 4 ? "\tmovss " : (asz <= 8 ? "\tmovsd " : "\tmovups "));
-            c->emitI64((i64)off); c->emit("(%rsp), ");
-            emitXmmReg(c, dstI[i]); c->emitLine("");
+            bool prog = false;
+            for (u32 i = 0; i < nr; i++)
+            {
+                if (done[i]) continue;
+                bool blocked = false;
+                for (u32 j = 0; j < nr; j++)
+                    if (!done[j] && j != i && stok[j] == dtok[i])
+                    { blocked = true; break; }
+                if (!blocked)
+                {
+                    emitCallArgCopy(c, rk[i], ri[i], rav[i]);
+                    done[i] = 1; rem--; prog = true;
+                }
+            }
+            if (prog) continue;
+            /* deadlock: walk wait edges to the repeated suffix —
+             * that suffix is the register cycle to break */
+            u32 start = 0;
+            for (u32 i = 0; i < nr; i++)
+                if (!done[i]) { start = i; break; }
+            u32 kc = 0;
+            u32 cur = start;
+            u32 repPos = nr;
+            while (true)
+            {
+                if (mark[cur] != 0)
+                {
+                    for (u32 t = 0; t < kc; t++)
+                        if (cyc[t] == cur) { repPos = t; break; }
+                    break;
+                }
+                mark[cur] = 1;
+                cyc[kc++] = cur;
+                u32 nxt = nr;
+                for (u32 j = 0; j < nr; j++)
+                    if (!done[j] && stok[j] == dtok[cur]) { nxt = j; break; }
+                if (nxt == nr) { repPos = nr; break; }
+                cur = nxt;
+            }
+            if (repPos == nr || repPos >= kc)
+            {
+                /* no cycle found — force-emit to guarantee progress */
+                for (u32 i = 0; i < nr; i++)
+                    if (!done[i])
+                    {
+                        emitCallArgCopy(c, rk[i], ri[i], rav[i]);
+                        done[i] = 1; rem--;
+                        break;
+                    }
+                continue;
+            }
+            /* cycle members cyc[repPos..kc-1]: each waits for the
+             * next; last waits for first. Save first's src to the
+             * scratch unless it is unclobberable (stok<0 — spilled or
+             * constant: nothing can overwrite it, emit it last). */
+            u32 iFirst = cyc[repPos];
+            if (stok[iFirst] < 0)
+            {
+                for (u32 t = kc; t-- > repPos + 1; )
+                {
+                    u32 idx = cyc[t];
+                    emitCallArgCopy(c, rk[idx], ri[idx], rav[idx]);
+                    done[idx] = 1; rem--;
+                }
+                emitCallArgCopy(c, rk[iFirst], ri[iFirst], rav[iFirst]);
+                done[iFirst] = 1; rem--;
+            }
+            else if (stok[iFirst] >= 0x100)
+            {
+                /* xmm cycle: stage first's src in xmm15, finish with
+                 * a full-width reg move into the arg xmm */
+                loadXmmArg(c, rav[iFirst], regs::XMM_SCRATCH);
+                for (u32 t = kc; t-- > repPos + 1; )
+                {
+                    u32 idx = cyc[t];
+                    emitCallArgCopy(c, rk[idx], ri[idx], rav[idx]);
+                    done[idx] = 1; rem--;
+                }
+                u32 mvb = sseArgMoveBytes(rav[iFirst]);
+                simdMoveRegRegPub(c, regs::XMM_SCRATCH, ri[iFirst],
+                                  mvb <= 16 ? 16 : mvb);
+                done[iFirst] = 1; rem--;
+            }
+            else
+            {
+                /* gpr cycle: stage first's src in r10 */
+                loadToReg(c, rav[iFirst], regs::SCRATCH_A, 64);
+                for (u32 t = kc; t-- > repPos + 1; )
+                {
+                    u32 idx = cyc[t];
+                    emitCallArgCopy(c, rk[idx], ri[idx], rav[idx]);
+                    done[idx] = 1; rem--;
+                }
+                c->emit("\tmovq %r10, ");
+                c->emit(regName(argRegPhys(ri[iFirst]))); c->emitLine("");
+                done[iFirst] = 1; rem--;
+            }
+            for (u32 i = 0; i < nr; i++) mark[i] = 0;
         }
+        dealloc<u8>(rk); dealloc<u8>(ri); dealloc<IrValue*>(rav);
+        dealloc<i32>(stok); dealloc<i32>(dtok);
+        dealloc<u8>(done); dealloc<u8>(mark); dealloc<u32>(cyc);
     }
 
     /* varargs: AL = number of vector regs used */
@@ -561,6 +626,7 @@ pub void iselCall(WinEmitCtx* c, IrInst* inst)
         if (indirect) emitIndirectTarget(c, fv, fvSlot, fvOff);
         if (callSret) emitSretPtr(c, inst, false);
         emitCallTarget(c, fv, fname);
+        if (subBytes > 0)
         {
             c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
         }
@@ -569,5 +635,6 @@ pub void iselCall(WinEmitCtx* c, IrInst* inst)
     dealloc<WinArgClass>(cls);
     dealloc<u8>(dstK);
     dealloc<u8>(dstI);
+    dealloc<u32>(dstOff);
 }
 
