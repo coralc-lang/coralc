@@ -1,0 +1,332 @@
+#[[no_drop_all]]
+// abi.crl: target-ABI classification queries for the IR layer.
+//
+// The internal convention (AbiKind::Pointer — the DEFAULT) keeps
+// aggregates-as-pointers: an aggregate-typed value is one pointer
+// slot, <=16B returns use the rax:rdx pair, >16B returns go through
+// a hidden sret pointer. Every backend already implements it, so it
+// stays the fallback for anything not explicitly classified.
+//
+// AbiKind::SysV_X86_64 selects the real System V per-eightbyte
+// classification (psABI "Parameter Passing"): each eightbyte of an
+// aggregate gets INTEGER / SSE / SSEUP / MEMORY, INTEGER eightbytes
+// consume GP arg regs, SSE consume xmm regs, SSEUP shares the upper
+// half of the previous xmm, and a MEMORY aggregate goes on the stack
+// by value. Return classification follows the same rules (MEMORY ->
+// sret, INTEGER -> rax:rdx sequence, SSE -> xmm0:xmm1, SSEUP -> upper
+// half of last xmm) — so {i64, double} correctly returns rax+xmm0
+// instead of the internal rax:rdx pair.
+//
+// The gate (muvmAbiForFunc): `extern` functions get a classifying ABI
+// — they bind foreign symbols compiled by real C compilers, so their
+// signatures must speak the platform ABI. Internal functions keep
+// Pointer: caller and callee agree either way, and the pointer
+// convention is cheaper. An explicit `!abi = "sysv"` / `"pointer"`
+// func-metadata entry overrides the gate — that is the opt-in hook
+// for address-taken internal functions that must satisfy a C
+// prototype.
+//
+// References: x86-64 psABI "Parameter Passing" / "Returning of
+// Values"; LLVM X86_64ABIInfo::classify.
+
+import muvm::irtypes { IrContext, IrType, IrTypeKind, IrFunc };
+import muvm::irMetadata { getFuncMetadata, find, MetadataSet, MetadataEntry, MetadataValueKind };
+import std::mman { alloc, dealloc };
+
+// class of one eightbyte of an aggregate under classification
+pub enum AbiEightClass
+{
+    NoClass,    // padding / uncovered bytes — never survives cleanup
+    Integer,    // GP register / stack eightbyte
+    Sse,        // low half of an xmm register
+    SseUp,      // high half of the previous xmm register
+    Memory,     // forces whole-aggregate MEMORY
+}
+
+// which ABI a signature is classified under. Pointer is the internal
+// default and means "do not classify — use the pointer convention".
+pub enum AbiKind
+{
+    Pointer,
+    SysV_X86_64,
+    // Win64_X86_64 — Win64 has no per-eightbyte split (aggregates >8B
+    // go by invisible reference); add when the backend needs it.
+}
+
+// per-eightbyte classification result for one type
+pub struct AbiTypeClasses
+{
+    AbiEightClass* eight;   // ceil(size/8) entries; null when nEight==0
+    u32 nEight;
+    bool wholeMemory;       // MEMORY class: stack by value / sret return
+}
+
+// ------------------------------------------------------------------
+// gate
+
+// the ABI a function's signature is classified under. An explicit
+// `!abi` func-metadata entry overrides everything: string "sysv" ->
+// SysV_X86_64, "pointer" -> Pointer (the opt-in hook for internal
+// functions whose address escapes to C code). Without it, externs on
+// the SysV x86-64 family (cc 0 = SystemV/target default —
+// SyscallX86_64 and SyscallMacOS share the classification; only
+// register *order* differs, which is the backend's per-cc table) get
+// real SysV classification. Win64 cc ids (1,2) stay Pointer until a
+// Win64 classifier exists. Everything internal stays Pointer.
+pub AbiKind muvmAbiForFunc(IrFunc* f)
+{
+    if (f == null) return AbiKind::Pointer;
+    MetadataSet* md = getFuncMetadata(f);
+    if (md != null)
+    {
+        MetadataEntry* e = find(md, "abi");
+        if (e != null && e->value.vkind == MetadataValueKind::String)
+        {
+            if (e->value.strVal.equals("sysv")) return AbiKind::SysV_X86_64;
+            if (e->value.strVal.equals("pointer")) return AbiKind::Pointer;
+        }
+    }
+    if (!f->isExtern) return AbiKind::Pointer;
+    if (f->cc == 1 || f->cc == 2) return AbiKind::Pointer;
+    return AbiKind::SysV_X86_64;
+}
+
+// ------------------------------------------------------------------
+// scalar leaf classes
+
+// the class a leaf type contributes to every eightbyte it covers.
+// Vector is handled by the walker (it spans several eightbytes).
+AbiEightClass abiLeafClass(IrType* t)
+{
+    if (t == null) return AbiEightClass::NoClass;
+    switch (t->kind)
+    {
+        IrTypeKind::Int |
+        IrTypeKind::Ptr |
+        IrTypeKind::Func => { return AbiEightClass::Integer; },
+        IrTypeKind::Float => { return AbiEightClass::Sse; },
+        else => { return AbiEightClass::NoClass; },
+    }
+}
+
+// psABI pairwise merge: equal -> same; NO_CLASS yields; MEMORY wins;
+// INTEGER beats SSE-family; anything else -> SSE.
+AbiEightClass abiMergeClass(AbiEightClass a, AbiEightClass b)
+{
+    if (a == b) return a;
+    if (a == AbiEightClass::NoClass) return b;
+    if (b == AbiEightClass::NoClass) return a;
+    if (a == AbiEightClass::Memory || b == AbiEightClass::Memory)
+        return AbiEightClass::Memory;
+    if (a == AbiEightClass::Integer || b == AbiEightClass::Integer)
+        return AbiEightClass::Integer;
+    return AbiEightClass::Sse;
+}
+
+// ------------------------------------------------------------------
+// layout helpers
+
+// field offset of params[idx] in a Struct IrType, recomputed with the
+// same rules createStructTypeAlign uses (packed bit0 of tflags ->
+// cumulative sizes; otherwise alignUp per field). IrType.params holds
+// the field types in layout order, so no IrStructType lookup is
+// needed. O(n) per call — signatures are small.
+u32 abiStructFieldOff(IrContext* ctx, IrType* t, u32 idx)
+{
+    bool packed = (t->tflags & 1) != 0;
+    u32 off = 0;
+    for (u32 i = 0; i <= idx; i++)
+    {
+        IrType* f = t->params[i];
+        if (!packed)
+        {
+            u32 al = ctx->irTypeAlignOf(f);
+            off = ctx->alignUpTo(off, al);
+        }
+        if (i == idx) return off;
+        off += ctx->irTypeSizeOf(f);
+    }
+    return off;
+}
+
+// mark every eightbyte overlapping [off, off+size) with `cls`.
+// Returns false when the range escapes the eightbyte array.
+bool abiMarkRange(AbiEightClass* eight, u32 nEight, u32 off, u32 size,
+                  AbiEightClass cls)
+{
+    if (size == 0) return true;
+    u32 first = off / 8;
+    u32 last = (off + size - 1) / 8;
+    if (last >= nEight) return false;
+    for (u32 e = first; e <= last; e++)
+        eight[e] = abiMergeClass(eight[e], cls);
+    return true;
+}
+
+// recursive per-eightbyte classification of `t` placed at absolute
+// byte offset `base` inside the aggregate. Returns false only on
+// internal inconsistency (caller treats as MEMORY).
+bool abiClassifyInto(IrContext* ctx, IrType* t, u32 base,
+                     AbiEightClass* eight, u32 nEight, u32 depth)
+{
+    if (t == null || depth > 24) return false;
+    u32 size = ctx->irTypeSizeOf(t);
+    if (size == 0) return true;
+
+    switch (t->kind)
+    {
+        IrTypeKind::Int |
+        IrTypeKind::Ptr |
+        IrTypeKind::Func |
+        IrTypeKind::Float => {
+            return abiMarkRange(eight, nEight, base, size, abiLeafClass(t));
+        },
+        IrTypeKind::Vector => {
+            /* psABI splits vector types into eightbyte chunks: least
+             * significant chunk SSE, the rest SSEUP (__m128/__m256/
+             * __m512 rule, generalized). Chunks are relative to the
+             * vector's own start; for the common 8-aligned placement
+             * they coincide with aggregate eightbytes exactly. */
+            u32 vsz = size;
+            for (u32 k = 0; k * 8 < vsz; k++)
+            {
+                AbiEightClass c = k == 0 ? AbiEightClass::Sse : AbiEightClass::SseUp;
+                u32 lo = base + k * 8;
+                u32 hi = lo + 8;
+                if (hi > base + vsz) hi = base + vsz;
+                if (!abiMarkRange(eight, nEight, lo, hi - lo, c)) return false;
+            }
+            return true;
+        },
+        IrTypeKind::Array => {
+            /* stride = element size: irTypeSizeOf(Array) is
+             * elemSize*count, i.e. the IR packs arrays tightly and
+             * every element type's size is a multiple of its align */
+            u32 esz = ctx->irTypeSizeOf(t->elem);
+            if (esz == 0) return false;
+            for (u32 k = 0; k < t->count; k++)
+                if (!abiClassifyInto(ctx, t->elem, base + k * esz,
+                                     eight, nEight, depth + 1))
+                    return false;
+            return true;
+        },
+        IrTypeKind::Union => {
+            /* every field overlaps at offset 0 — each eightbyte merges
+             * the classes of ALL fields covering it */
+            for (u32 i = 0; i < t->nparams; i++)
+            {
+                IrType* f = t->params[i];
+                if (!abiClassifyInto(ctx, f, base, eight, nEight, depth + 1))
+                    return false;
+            }
+            return true;
+        },
+        IrTypeKind::Struct => {
+            for (u32 i = 0; i < t->nparams; i++)
+            {
+                IrType* f = t->params[i];
+                u32 lo = abiStructFieldOff(ctx, t, i);
+                u32 fo = base + lo;
+                /* unaligned field -> whole aggregate MEMORY (psABI
+                 * rule 1). Only reachable through packed layouts:
+                 * natural structs alignUp every field. */
+                u32 fal = ctx->irTypeAlignOf(f);
+                if (fal > 1 && (fo % fal) != 0) return false;
+                if (!abiClassifyInto(ctx, f, fo, eight, nEight, depth + 1))
+                    return false;
+            }
+            return true;
+        },
+        else => { return true; }, // Void/Token/Metadata: no bytes voted
+    }
+}
+
+// post-merger cleanup (psABI step 5): MEMORY propagates; >16B needs
+// the all-SSE/SSEUP pattern to stay in registers; a leading SSEUP
+// demotes to SSE.
+void abiPostMerge(AbiTypeClasses* r)
+{
+    for (u32 e = 0; e < r->nEight; e++)
+        if (r->eight[e] == AbiEightClass::Memory) { r->wholeMemory = true; return; }
+    if (r->nEight > 2)
+    {
+        if (r->eight[0] != AbiEightClass::Sse) { r->wholeMemory = true; return; }
+        for (u32 e = 1; e < r->nEight; e++)
+            if (r->eight[e] != AbiEightClass::SseUp)
+            { r->wholeMemory = true; return; }
+    }
+    /* uncovered eightbytes (pure padding) vote INTEGER — psABI's
+     * NO_CLASS -> INTEGER cleanup */
+    for (u32 e = 0; e < r->nEight; e++)
+        if (r->eight[e] == AbiEightClass::NoClass)
+            r->eight[e] = AbiEightClass::Integer;
+    for (u32 e = 0; e < r->nEight; e++)
+    {
+        if (r->eight[e] != AbiEightClass::SseUp) continue;
+        bool preceded = e > 0 &&
+            (r->eight[e - 1] == AbiEightClass::Sse ||
+             r->eight[e - 1] == AbiEightClass::SseUp);
+        if (!preceded) r->eight[e] = AbiEightClass::Sse;
+    }
+}
+
+// ------------------------------------------------------------------
+// public queries
+
+// classify `t` into per-eightbyte classes under `abi`. Only meaningful
+// for classifying ABIs — Pointer returns false and the caller keeps
+// the internal convention. `out` is caller-owned; eight is alloc'd
+// (dealloc with dealloc<AbiEightClass>) when nEight > 0.
+pub bool muvmAbiClassifyType(IrContext* ctx, IrType* t, AbiKind abi,
+                             AbiTypeClasses* out)
+{
+    out->eight = null;
+    out->nEight = 0;
+    out->wholeMemory = false;
+    if (ctx == null || t == null || abi != AbiKind::SysV_X86_64) return false;
+
+    u32 size = ctx->irTypeSizeOf(t);
+    if (size == 0) return true;
+    u32 nEight = (size + 7) / 8;
+    /* >8 eightbytes (>64B) or unaligned fields -> MEMORY up front */
+    if (nEight > 8) { out->wholeMemory = true; return true; }
+
+    AbiEightClass* eight = alloc<AbiEightClass>((usize)nEight);
+    for (u32 e = 0; e < nEight; e++) eight[e] = AbiEightClass::NoClass;
+
+    bool ok = abiClassifyInto(ctx, t, 0, eight, nEight, 0);
+    if (!ok)
+    {
+        dealloc<AbiEightClass>(eight);
+        out->wholeMemory = true;
+        return true;
+    }
+
+    AbiTypeClasses r;
+    r.eight = eight;
+    r.nEight = nEight;
+    r.wholeMemory = false;
+    abiPostMerge(&r);
+    *out = r;
+    return true;
+}
+
+// does `retTy` need a hidden sret pointer under `abi`? Pointer abi:
+// the internal rule (>16B aggregate). SysV: the classified aggregate
+// is MEMORY — which for returns is exactly size>16B non-all-SSE plus
+// any MEMORY-class layout, matching psABI "caller provides space".
+pub bool muvmAbiRetSret(IrContext* ctx, IrType* retTy, AbiKind abi)
+{
+    if (ctx == null || retTy == null) return false;
+    if (abi == AbiKind::Pointer)
+    {
+        if (retTy->kind != IrTypeKind::Struct &&
+            retTy->kind != IrTypeKind::Array &&
+            retTy->kind != IrTypeKind::Union) return false;
+        return ctx->irTypeSizeOf(retTy) > 16;
+    }
+    AbiTypeClasses c;
+    if (!muvmAbiClassifyType(ctx, retTy, abi, &c)) return false;
+    if (c.eight != null) dealloc<AbiEightClass>(c.eight);
+    return c.wholeMemory;
+}
