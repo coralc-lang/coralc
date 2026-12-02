@@ -15,7 +15,6 @@ swap:                                   # @swap
 	xorl	%eax, %eax
 	movq	%r8, %rcx
 	movq	%rdi, %rsi
-0, %rsp
 # %bb.1:
 .LBB1_6:
 	cmpq	%r9, %rax
@@ -28,7 +27,6 @@ swap:                                   # @swap
 	movq	%rcx, %r11
 	movq	%r10, %rcx
 	movq	%r11, %rsi
-0, %rsp
 	jmp	.LBB1_6
 # %bb.3:
 .LBB1_8:
@@ -47,17 +45,28 @@ swap:                                   # @swap
 	.type	main,@function
 main:                                   # @main
 	.cfi_startproc
-	subq	$8, %rsp
-	.cfi_def_cfa_offset 16
 # %bb.0:
 .LBB21_22:
-	movq	$3, %rdi
-	movq	$4, %rsi
-	movq	$10, %rdx
-	call	swap
-	movq	%rax, %rdi
-	movl	%edi, %eax
-	addq	$8, %rsp
+	xorl	%esi, %esi
+	movq	$3, %r8
+	movq	$4, %rdi
+# %bb.1:
+.LBB21_39:
+	cmpq	$10, %rsi
+	jge	.LBB21_41
+# %bb.2:
+.LBB21_40:
+	leaq	1(%rsi), %r8
+	movq	%r8, %rsi
+	movq	%rdi, %r10
+	movq	%r8, %r11
+	movq	%r10, %r8
+	movq	%r11, %rdi
+	jmp	.LBB21_39
+# %bb.3:
+.LBB21_41:
+	leaq	(%r8,%rdi,1), %rsi
+	movl	%esi, %eax
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end21:

@@ -12,11 +12,11 @@ fma_f:                                  # @fma_f
 # %bb.0:
 .LBB1_5:
 	subq	$48, %rsp
-	movaps	%xmm0, %xmm15
+	movss	%xmm0, %xmm15
 	movups	%xmm15, 0(%rsp)
-	movaps	%xmm1, %xmm15
+	movss	%xmm1, %xmm15
 	movups	%xmm15, 16(%rsp)
-	movaps	%xmm2, %xmm15
+	movss	%xmm2, %xmm15
 	movups	%xmm15, 32(%rsp)
 	movss	0(%rsp), %xmm0
 	movss	16(%rsp), %xmm1
@@ -24,7 +24,7 @@ fma_f:                                  # @fma_f
 	call	fmaf@PLT
 	movaps	%xmm0, %xmm3
 	addq	$48, %rsp
-	movaps	%xmm3, %xmm0
+	movss	%xmm3, %xmm0
 	addq	$8, %rsp
 	.cfi_def_cfa %rsp, 8
 	retq
@@ -45,11 +45,11 @@ fma_d:                                  # @fma_d
 # %bb.0:
 .LBB8_12:
 	subq	$48, %rsp
-	movaps	%xmm0, %xmm15
+	movsd	%xmm0, %xmm15
 	movups	%xmm15, 0(%rsp)
-	movaps	%xmm1, %xmm15
+	movsd	%xmm1, %xmm15
 	movups	%xmm15, 16(%rsp)
-	movaps	%xmm2, %xmm15
+	movsd	%xmm2, %xmm15
 	movups	%xmm15, 32(%rsp)
 	movsd	0(%rsp), %xmm0
 	movsd	16(%rsp), %xmm1
@@ -57,7 +57,7 @@ fma_d:                                  # @fma_d
 	call	fma@PLT
 	movaps	%xmm0, %xmm3
 	addq	$48, %rsp
-	movaps	%xmm3, %xmm0
+	movsd	%xmm3, %xmm0
 	addq	$8, %rsp
 	.cfi_def_cfa %rsp, 8
 	retq
@@ -75,11 +75,6 @@ main:                                   # @main
 	.cfi_startproc
 # %bb.0:
 .LBB15_16:
-	movl	$0, %r10d
-	movd	%r10d, %xmm0
-	movl	$0, %r10d
-	movd	%r10d, %xmm15
-	addss	%xmm15, %xmm0
 	xorl	%eax, %eax
 	.cfi_def_cfa %rsp, 8
 	retq

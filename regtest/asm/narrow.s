@@ -117,13 +117,12 @@ minmax8:                                # @minmax8
 	.cfi_startproc
 # %bb.0:
 .LBB32_35:
-	cmpb	%sil, %dil
-	setl	%r8b
-	movzbl	%r8b, %r8d
-	movl	%esi, %eax
-	movl	%edi, %r11d
-	testb	%r8b, %r8b
-	cmovne	%r11d, %eax
+	movl	%edi, %eax
+	movl	%esi, %r11d
+	movsbl	%al, %eax
+	movsbl	%r11b, %r11d
+	cmpl	%r11d, %eax
+	cmovg	%r11d, %eax
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end32:
@@ -142,10 +141,6 @@ main:                                   # @main
 	.cfi_def_cfa_offset 16
 # %bb.0:
 .LBB39_40:
-	movq	$246, %rdi
-	movq	$3, %rsi
-	call	sdiv8
-	movl	%eax, %edi
 	movq	$255, %rdi
 	movq	$2, %rsi
 	call	icmp8

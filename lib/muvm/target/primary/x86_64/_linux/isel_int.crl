@@ -17,6 +17,7 @@ use muvm::target::primary::x86_64::_linux::linux { ArgClass, classifyArg, typeSi
 use muvm::target::primary::x86_64::_linux::prologue;
 
 use muvm::target::primary::x86_64::_linux::core { EmitCtx, Shape, TyClass, tyClassOf, VReg, emitByteReg, emitOpImm, emitOpMem, emitOpReg, emitRegExact, emitWordReg, emitXmmReg, intSfx, isVRegOperand, loadToReg, loadToXmm, regExactFor, regForWidth, regName, regW, shapeOf, spillOff, storeFromXmm, storeImmEncodable, storeToVReg, vmapFind };
+use muvm::target::primary::x86_64::_linux::hostfeat { hostHasPopcnt, hostHasBmi };
 
 /* ================= isel rule tables =================
  * Rule = {shape mask for operand B (and C), action id}.
@@ -169,6 +170,25 @@ pub void iselAlu(EmitCtx* c, IrInst* inst, str sop)
         return;
     }
 
+    /* mul by a power of two lowers to shl — same or fewer uops than
+     * imul and no flags/latency penalty (GCC/LLVM both prefer shl) */
+    if (inst->opcode == IrOpcode::Mul && b != null &&
+        b->kind == IrValueKind::ConstInt && b->valData != 0)
+    {
+        u64 pv = b->valData;
+        if (w < 64) pv &= (((u64)1 << (u64)w) - (u64)1);
+        if (pv != 0 && (pv & (pv - 1)) == 0)
+        {
+            u64 sh = 0;
+            while ((pv & 1) == 0) { pv >>= 1; sh++; }
+            loadToReg(c, a, useR, w);
+            c->emit("\tshl"); c->emit(intSfx(regW(w))); c->emit(" $");
+            c->emitU64(sh); c->emit(", "); emitRegExact(c, useR, w); c->emitLine("");
+            if (dp < 0) storeToVReg(c, dvid, useR, w);
+            return;
+        }
+    }
+
     loadToReg(c, a, useR, w);
 
     if (b != null && b->kind == IrValueKind::ConstInt &&
@@ -221,8 +241,11 @@ pub void iselShift(EmitCtx* c, IrInst* inst, str sop)
     if (cnt != null && cnt->kind == IrValueKind::ConstInt)
     {
         u64 k = cnt->valData & (w >= 64 ? 63 : 31);
-        c->emit("\t"); c->emit(sop); c->emit(" $");
-        c->emitU64(k); c->emit(", "); emitRegExact(c, useR, w); c->emitLine("");
+        if (k != 0)
+        {
+            c->emit("\t"); c->emit(sop); c->emit(" $");
+            c->emitU64(k); c->emit(", "); emitRegExact(c, useR, w); c->emitLine("");
+        }
     }
     else
     {
@@ -363,6 +386,133 @@ pub void iselICmp(EmitCtx* c, IrInst* inst)
 }
 
 
+/* div/rem by a constant power of two -> shifts (GCC/LLVM lowering).
+ * Unsigned quot = shr, unsigned rem = and (mask or shift-pair trick
+ * when the mask exceeds imm32). Signed quot = (x + ((x>>(ow-1)) &
+ * mask)) >> k arithmetic; signed rem = x - (q<<k). Returns false for
+ * non-pow2 divisors and the rare signed mask>imm32 case (idiv). */
+bool iselDivConstPow2(EmitCtx* c, IrInst* inst, IrValue* a, IrValue* b,
+                      bool isSigned, bool wantRem)
+{
+    if (b == null || b->kind != IrValueKind::ConstInt) return false;
+    u32 w = a != null && a->type != null ? a->type->width : 64;
+    u64 d = b->valData;
+    if (w < 64) d &= (((u64)1 << (u64)w) - (u64)1);
+    if (d == 0 || (d & (d - 1)) != 0) return false;
+    u32 ow = w >= 64 ? 64 : 32;
+    u64 kk = 0;
+    u64 dd = d;
+    while ((dd & 1) == 0) { dd >>= 1; kk++; }
+    u64 kmask = kk >= 64 ? ~0ull : (((u64)1 << kk) - (u64)1);
+    /* signed bias needs mask as and-imm; huge divisors (>=2^32 at
+     * w=64) don't fit imm32 — keep idiv for those */
+    if (isSigned && kmask > 0x7FFFFFFFu) return false;
+    u32 dvid = c->vregFor(&inst->base);
+    i32 dp = (i32)c->vregs[(usize)dvid].phys;
+    u8 useR = dp >= 0 ? (u8)dp : regs::SCRATCH_A;
+    u8 tmp = regs::SCRATCH_B;
+    loadToReg(c, a, useR, w);
+    /* canonicalize narrow operands to the working width */
+    if (w <= 8)
+    {
+        c->emit(isSigned ? "\tmovsbl " : "\tmovzbl ");
+        emitRegExact(c, useR, 8); c->emit(", ");
+        c->emit(regForWidth(useR, 32)); c->emitLine("");
+    }
+    else if (w <= 16)
+    {
+        c->emit(isSigned ? "\tmovswl " : "\tmovzwl ");
+        emitRegExact(c, useR, 16); c->emit(", ");
+        c->emit(regForWidth(useR, 32)); c->emitLine("");
+    }
+    str osfx = intSfx(ow);
+    str oreg = regForWidth(useR, ow);
+    str treg = regForWidth(tmp, ow);
+    if (d == 1)
+    {
+        if (wantRem)
+        {
+            c->emit("\txor"); c->emit(osfx); c->emit(" ");
+            c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
+        }
+        if (dp < 0) storeToVReg(c, dvid, useR, w);
+        c->divValid = 0;
+        return true;
+    }
+    u64 k = kk;
+    u64 mask = kmask;
+    if (!isSigned)
+    {
+        if (wantRem)
+        {
+            /* rem = x & (d-1): and-imm, or shl/shr pair for huge masks */
+            c->emit("\tmov"); c->emit(osfx); c->emit(" ");
+            c->emit(oreg); c->emit(", "); c->emit(treg); c->emitLine("");
+            if (mask <= 0x7FFFFFFFu)
+            {
+                c->emit("\tand"); c->emit(osfx); c->emit(" $");
+                c->emitU64(mask); c->emit(", "); c->emit(treg); c->emitLine("");
+            }
+            else
+            {
+                u64 sh = (u64)ow - k;
+                c->emit("\tshl"); c->emit(osfx); c->emit(" $");
+                c->emitU64(sh); c->emit(", "); c->emit(treg); c->emitLine("");
+                c->emit("\tshr"); c->emit(osfx); c->emit(" $");
+                c->emitU64(sh); c->emit(", "); c->emit(treg); c->emitLine("");
+            }
+            c->emit("\tmov"); c->emit(osfx); c->emit(" ");
+            c->emit(treg); c->emit(", "); c->emit(oreg); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tshr"); c->emit(osfx); c->emit(" $");
+            c->emitU64(k); c->emit(", "); c->emit(oreg); c->emitLine("");
+        }
+    }
+    else
+    {
+        if (wantRem)
+        {
+            /* push x; bias+q into oreg; q<<k into treg; pop x; sub */
+            c->emit("\tpushq "); c->emit(regName(useR)); c->emitLine("");
+            c->emit("\tmov"); c->emit(osfx); c->emit(" ");
+            c->emit(oreg); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tsar"); c->emit(osfx); c->emit(" $");
+            c->emitU64((u64)(ow - 1)); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tand"); c->emit(osfx); c->emit(" $");
+            c->emitU64(mask); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tadd"); c->emit(osfx); c->emit(" ");
+            c->emit(treg); c->emit(", "); c->emit(oreg); c->emitLine("");
+            c->emit("\tsar"); c->emit(osfx); c->emit(" $");
+            c->emitU64(k); c->emit(", "); c->emit(oreg); c->emitLine("");
+            c->emit("\tmov"); c->emit(osfx); c->emit(" ");
+            c->emit(oreg); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tshl"); c->emit(osfx); c->emit(" $");
+            c->emitU64(k); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tpopq "); c->emit(regName(useR)); c->emitLine("");
+            c->emit("\tsub"); c->emit(osfx); c->emit(" ");
+            c->emit(treg); c->emit(", "); c->emit(oreg); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tmov"); c->emit(osfx); c->emit(" ");
+            c->emit(oreg); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tsar"); c->emit(osfx); c->emit(" $");
+            c->emitU64((u64)(ow - 1)); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tand"); c->emit(osfx); c->emit(" $");
+            c->emitU64(mask); c->emit(", "); c->emit(treg); c->emitLine("");
+            c->emit("\tadd"); c->emit(osfx); c->emit(" ");
+            c->emit(treg); c->emit(", "); c->emit(oreg); c->emitLine("");
+            c->emit("\tsar"); c->emit(osfx); c->emit(" $");
+            c->emitU64(k); c->emit(", "); c->emit(oreg); c->emitLine("");
+        }
+    }
+    if (dp < 0) storeToVReg(c, dvid, useR, w);
+    c->divValid = 0;
+    return true;
+}
+
 /* div/rem: dst = a / b or a % b. x86 needs rax=dividend (rdx sign/zero
  * extended), divisor in a non-rax/rdx reg; result rax(quot)/rdx(rem). */
 pub void iselDivRem(EmitCtx* c, IrInst* inst, bool isSigned, bool wantRem)
@@ -370,6 +520,7 @@ pub void iselDivRem(EmitCtx* c, IrInst* inst, bool isSigned, bool wantRem)
     IrValue* a = inst->nops > 0 ? inst->ops[0] : null;
     IrValue* b = inst->nops > 1 ? inst->ops[1] : null;
     u32 w = a != null && a->type != null ? a->type->width : 64;
+    if (iselDivConstPow2(c, inst, a, b, isSigned, wantRem)) return;
     /* paired div: previous inst already ran idiv on (a,b,signed) —
      * rax=quot rdx=rem are still live, skip straight to the result.
      * Narrow forms canonicalize into eax, so they cannot pair. */
@@ -631,6 +782,56 @@ pub void iselCast(EmitCtx* c, IrInst* inst)
 }
 
 
+/* SWAR popcount fallback for hosts without POPCNT (pre-Nehalem).
+ * Counts the 32-bit view of `useR`; uses SCRATCH_B (r11) as temp.
+ * For ow==64 the halves are counted separately with push/pop parking
+ * since only two scratch regs exist. Result lands in useR's low 32
+ * bits with the upper half zeroed. */
+void emitPopcntSwAR32(EmitCtx* c, str av, str tv)
+{
+    c->emit("\tmovl "); c->emit(av); c->emit(", "); c->emit(tv); c->emitLine("");
+    c->emit("\tshrl $1, "); c->emit(tv); c->emitLine("");
+    c->emit("\tandl $0x55555555, "); c->emit(tv); c->emitLine("");
+    c->emit("\tsubl "); c->emit(tv); c->emit(", "); c->emit(av); c->emitLine("");
+    c->emit("\tmovl "); c->emit(av); c->emit(", "); c->emit(tv); c->emitLine("");
+    c->emit("\tshrl $2, "); c->emit(tv); c->emitLine("");
+    c->emit("\tandl $0x33333333, "); c->emit(tv); c->emitLine("");
+    c->emit("\tandl $0x33333333, "); c->emit(av); c->emitLine("");
+    c->emit("\taddl "); c->emit(tv); c->emit(", "); c->emit(av); c->emitLine("");
+    c->emit("\tmovl "); c->emit(av); c->emit(", "); c->emit(tv); c->emitLine("");
+    c->emit("\tshrl $4, "); c->emit(tv); c->emitLine("");
+    c->emit("\taddl "); c->emit(tv); c->emit(", "); c->emit(av); c->emitLine("");
+    c->emit("\tandl $0x0F0F0F0F, "); c->emit(av); c->emitLine("");
+    c->emit("\timull $0x01010101, "); c->emit(av); c->emit(", "); c->emit(av); c->emitLine("");
+    c->emit("\tshrl $24, "); c->emit(av); c->emitLine("");
+}
+
+void emitPopcntSwAR(EmitCtx* c, u8 useR, u32 ow)
+{
+    str rv = regForWidth(useR, ow);
+    str tv = regForWidth(regs::SCRATCH_B, ow);
+    if (ow <= 32)
+    {
+        emitPopcntSwAR32(c,
+            regForWidth(useR, 32), regForWidth(regs::SCRATCH_B, 32));
+        return;
+    }
+    /* 64-bit: hi half -> stack, count lo, restore hi, count it using
+     * useR as the temp (its pc_lo result is parked on the stack) */
+    c->emit("\tmovq "); c->emit(rv); c->emit(", "); c->emit(tv); c->emitLine("");
+    c->emit("\tshrq $32, "); c->emit(tv); c->emitLine("");
+    c->emit("\tpushq "); c->emit(tv); c->emitLine("");
+    emitPopcntSwAR32(c,
+        regForWidth(useR, 32), regForWidth(regs::SCRATCH_B, 32));
+    c->emit("\tpopq "); c->emit(tv); c->emitLine("");
+    c->emit("\tpushq "); c->emit(rv); c->emitLine("");
+    emitPopcntSwAR32(c,
+        regForWidth(regs::SCRATCH_B, 32), regForWidth(useR, 32));
+    c->emit("\tpopq "); c->emit(rv); c->emitLine("");
+    c->emit("\taddl "); c->emit(regForWidth(regs::SCRATCH_B, 32)); c->emit(", ");
+    c->emit(regForWidth(useR, 32)); c->emitLine("");
+}
+
 pub void iselBitop(EmitCtx* c, IrInst* inst)
 {
     if (inst->nops < 1) return;
@@ -647,8 +848,9 @@ pub void iselBitop(EmitCtx* c, IrInst* inst)
         {
             /* no 8/16-bit forms: zero-extend into 32 bits, run the
              * 32/64-bit op; lzcnt needs a width bias correction */
-            str mn = inst->opcode == IrOpcode::CtPop ? "popcnt" :
-                     inst->opcode == IrOpcode::CtLz ? "lzcnt" : "tzcnt";
+            u32 ow = w >= 64 ? 64 : 32;
+            str oreg = regForWidth(useR, ow);
+            str osfx = intSfx(ow);
             u32 bias = 0;
             if (w <= 8)
             {
@@ -662,14 +864,68 @@ pub void iselBitop(EmitCtx* c, IrInst* inst)
                 c->emit(regForWidth(useR, 32)); c->emitLine("");
                 bias = 16;
             }
-            u32 ow = w >= 64 ? 64 : 32;
-            str oreg = regForWidth(useR, ow);
-            c->emit("\t"); c->emit(mn); c->emit(intSfx(ow)); c->emit(" ");
-            c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
-            if (bias > 0 && inst->opcode == IrOpcode::CtLz)
+            if (inst->opcode == IrOpcode::CtPop)
             {
-                c->emit("\tsubl $"); c->emitU64((u64)bias); c->emit(", ");
-                c->emit(regForWidth(useR, 32)); c->emitLine("");
+                if (hostHasPopcnt())
+                {
+                    c->emit("\tpopcnt"); c->emit(osfx); c->emit(" ");
+                    c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
+                }
+                else emitPopcntSwAR(c, useR, ow);
+            }
+            else if (inst->opcode == IrOpcode::CtLz)
+            {
+                if (hostHasBmi())
+                {
+                    c->emit("\tlzcnt"); c->emit(osfx); c->emit(" ");
+                    c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
+                }
+                else
+                {
+                    /* bsr leaves dst untouched on src==0 (x86-64 pass-through,
+                     * same assumption LLVM makes): preset dst so the xor below
+                     * yields ow for zero and lzcnt otherwise */
+                    u64 preset = (u64)ow ^ (u64)(ow - 1);
+                    c->emit("\tmov"); c->emit(osfx); c->emit(" $");
+                    c->emitU64(preset); c->emit(", "); c->emit(oreg); c->emitLine("");
+                    c->emit("\trep bsr"); c->emit(osfx); c->emit(" ");
+                    c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
+                    c->emit("\txor"); c->emit(osfx); c->emit(" $");
+                    c->emitU64((u64)(ow - 1)); c->emit(", "); c->emit(oreg); c->emitLine("");
+                }
+                if (bias > 0)
+                {
+                    c->emit("\tsubl $"); c->emitU64((u64)bias); c->emit(", ");
+                    c->emit(regForWidth(useR, 32)); c->emitLine("");
+                }
+            }
+            else /* CtTz */
+            {
+                if (hostHasBmi())
+                {
+                    c->emit("\ttzcnt"); c->emit(osfx); c->emit(" ");
+                    c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
+                    if (w <= 16)
+                    {
+                        /* tzcnt of the zero-extended value gives ow, but the
+                         * result for a zero narrow input is w */
+                        c->emit("\tmovl $"); c->emitU64((u64)w); c->emit(", ");
+                        c->emit(regForWidth(regs::SCRATCH_B, 32)); c->emitLine("");
+                        c->emit("\tcmpl $"); c->emitU64((u64)ow); c->emit(", ");
+                        c->emit(regForWidth(useR, 32)); c->emitLine("");
+                        c->emit("\tcmove "); c->emit(regForWidth(regs::SCRATCH_B, 32));
+                        c->emit(", "); c->emit(regForWidth(useR, 32)); c->emitLine("");
+                    }
+                }
+                else
+                {
+                    /* rep bsf = tzcnt on BMI parts, plain bsf elsewhere; preset
+                     * dst to the result width so src==0 yields w */
+                    c->emit("\tmov"); c->emit(osfx); c->emit(" $");
+                    c->emitU64((u64)w); c->emit(", "); c->emit(oreg); c->emitLine("");
+                    c->emit("\trep bsf"); c->emit(osfx); c->emit(" ");
+                    c->emit(oreg); c->emit(", "); c->emit(oreg); c->emitLine("");
+                }
             }
         },
         IrOpcode::Bswap =>
