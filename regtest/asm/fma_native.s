@@ -9,9 +9,9 @@ fma_f:                                  # @fma_f
 	.cfi_startproc
 # %bb.0:
 .LBB1_5:
-	movaps	%xmm2, %xmm3
+	movss	%xmm2, %xmm3
 	vfmadd231ss	%xmm1, %xmm0, %xmm3
-	movaps	%xmm3, %xmm0
+	movss	%xmm3, %xmm0
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end1:
@@ -28,9 +28,9 @@ fma_d:                                  # @fma_d
 	.cfi_startproc
 # %bb.0:
 .LBB8_12:
-	movaps	%xmm2, %xmm3
+	movsd	%xmm2, %xmm3
 	vfmadd231sd	%xmm1, %xmm0, %xmm3
-	movaps	%xmm3, %xmm0
+	movsd	%xmm3, %xmm0
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end8:
@@ -47,11 +47,6 @@ main:                                   # @main
 	.cfi_startproc
 # %bb.0:
 .LBB15_16:
-	movl	$0, %r10d
-	movd	%r10d, %xmm0
-	movl	$0, %r10d
-	movd	%r10d, %xmm15
-	addss	%xmm15, %xmm0
 	xorl	%eax, %eax
 	.cfi_def_cfa %rsp, 8
 	retq

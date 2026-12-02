@@ -117,9 +117,18 @@ struct Scev
     u64* phiStepBits;   // const-step phis: update is phi +/- ConstInt
     bool* phiHasStep;
     IrValue** phiInitV; // preheader value of each phi
+    bool* phiGeo;       // geometric phis: update is a*phi + A*iv + B
+    Plan** geoA;        // ratio plan `a` per geometric phi
+    Plan** geoB;        // constant plan `B` per geometric phi
+    Plan** geoQ;        // iv-coefficient plan `A` per geometric phi
     u32 nphi;
     u32 ivIdx;
     IrValue** ivExit;
+
+    // geometric closed form needs a compile-time trip count
+    bool geoNComputed;
+    bool geoNValid;
+    u64 geoN;
 
     IrInst* anchor;
     IrValue* tc64;
@@ -252,6 +261,82 @@ bool planIsZero(Plan* p)
 {
     if (p == null) return true;
     return p->kind == PlanKind::PL_CONST && p->c == 0;
+}
+
+// every leaf of the plan is a constant or a loop-invariant value —
+// required for geometric ratios/increments (they are emitted once in
+// the preheader and reused across the whole closed form)
+bool planIsInvariantPlan(Scev* s, Plan* p, u32 depth)
+{
+    if (p == null || depth > 24) return false;
+    switch (p->kind)
+    {
+        PlanKind::PL_CONST => { return true; },
+        PlanKind::PL_INV => { return isInvariant(s, p->v); },
+        PlanKind::PL_ADD | PlanKind::PL_SUB | PlanKind::PL_MUL => {
+            return planIsInvariantPlan(s, p->a, depth + 1) &&
+                   planIsInvariantPlan(s, p->b, depth + 1);
+        },
+        PlanKind::PL_NEG => { return planIsInvariantPlan(s, p->a, depth + 1); },
+    }
+    return false;
+}
+
+// compile-time trip count, mirroring the tc64 emission below exactly.
+// Requires ivStart and bound to be constants; returns false otherwise.
+bool constTripN(Scev* s, u64* out)
+{
+    if (s->ivStart == null || s->ivStart->kind != IrValueKind::ConstInt)
+        return false;
+    if (!s->boundIsConst) return false;
+    u32 w = s->ivTy->width;
+    u64 wmask = tyMask(w);
+    u64 start64 = s->ivStart->valData & wmask;
+    u64 bound64 = s->boundConst & wmask;
+    bool down = (s->xpred == IrICmpPred::Ugt || s->xpred == IrICmpPred::Sgt ||
+                 (s->xpred == IrICmpPred::Ne && s->stepSigned < 0));
+    u64 hi = down ? start64 : bound64;
+    u64 lo = down ? bound64 : start64;
+    u64 d = hi - lo;   // wraps mod 2^64 like the emitted Sub i64
+    u64 m = s->stepMag;
+    u64 tc;
+    if (s->xpred == IrICmpPred::Ne)
+    {
+        tc = d;
+    }
+    else if (m == 1 && s->xpred == IrICmpPred::Ult && start64 == 0)
+    {
+        tc = bound64;
+    }
+    else
+    {
+        u64 q = d / m;
+        u64 r = d % m;
+        if (s->xpred == IrICmpPred::Ule || s->xpred == IrICmpPred::Sle)
+            tc = q + 1;
+        else
+            tc = q + (r != 0 ? 1 : 0);
+        // zero-trip guard: icmp(ivStart, bound, xpred) evaluated in the
+        // iv type — unsigned preds compare masked bits, signed preds
+        // compare sign-extended values
+        bool guard;
+        switch (s->xpred)
+        {
+            IrICmpPred::Ult => { guard = start64 < bound64; },
+            IrICmpPred::Ule => { guard = start64 <= bound64; },
+            IrICmpPred::Ugt => { guard = start64 > bound64; },
+            IrICmpPred::Uge => { guard = start64 >= bound64; },
+            IrICmpPred::Slt => { guard = sextVal(start64, w) < sextVal(bound64, w); },
+            IrICmpPred::Sle => { guard = sextVal(start64, w) <= sextVal(bound64, w); },
+            IrICmpPred::Sgt => { guard = sextVal(start64, w) > sextVal(bound64, w); },
+            IrICmpPred::Sge => { guard = sextVal(start64, w) >= sextVal(bound64, w); },
+            IrICmpPred::Ne => { guard = start64 != bound64; },
+            else => { return false; },
+        }
+        if (!guard) tc = 0;
+    }
+    *out = tc;
+    return true;
 }
 
 // E = A*iv + B extraction. All plans evaluate in ivTy width; the caller
@@ -626,6 +711,10 @@ void freeLoopScratch(Scev* s)
     if (s->phiStepBits != null) { dealloc<u64>(s->phiStepBits); s->phiStepBits = null; }
     if (s->phiHasStep != null) { dealloc<bool>(s->phiHasStep); s->phiHasStep = null; }
     if (s->phiInitV != null) { dealloc<IrValue*>(s->phiInitV); s->phiInitV = null; }
+    if (s->phiGeo != null) { dealloc<bool>(s->phiGeo); s->phiGeo = null; }
+    if (s->geoA != null) { dealloc<Plan*>(s->geoA); s->geoA = null; }
+    if (s->geoB != null) { dealloc<Plan*>(s->geoB); s->geoB = null; }
+    if (s->geoQ != null) { dealloc<Plan*>(s->geoQ); s->geoQ = null; }
     if (s->ivExit != null) { dealloc<IrValue*>(s->ivExit); s->ivExit = null; }
     if (s->escInst != null) { dealloc<IrInst*>(s->escInst); s->escInst = null; }
     if (s->escVals != null) { dealloc<IrValue*>(s->escVals); s->escVals = null; }
@@ -652,6 +741,8 @@ void scevReset(Scev* s, IrContext* ctx, IrFunc* func)
         .boundIsConst = false, .boundConst = 0, .nsw = false,
         .phis = null, .affs = null, .updOp = null, .nphi = 0,
         .phiStepBits = null, .phiHasStep = null, .phiInitV = null,
+        .phiGeo = null, .geoA = null, .geoB = null, .geoQ = null,
+        .geoNComputed = false, .geoNValid = false, .geoN = 0,
         .ivIdx = ~0u, .ivExit = null,
         .anchor = null, .tc64 = null, .tri64 = null, .triEmitted = false,
         .escInst = null, .escVals = null, .nesc = 0, .capEsc = 0,
@@ -915,12 +1006,20 @@ bool tryLoop(Scev* s, IrLoop* lp)
     s->phiStepBits = alloc<u64>((usize)nphi);
     s->phiHasStep = alloc<bool>((usize)nphi);
     s->phiInitV = alloc<IrValue*>((usize)nphi);
+    s->phiGeo = alloc<bool>((usize)nphi);
+    s->geoA = alloc<Plan*>((usize)nphi);
+    s->geoB = alloc<Plan*>((usize)nphi);
+    s->geoQ = alloc<Plan*>((usize)nphi);
     for (u32 i = 0; i < nphi; i++)
     {
         s->ivExit[i] = null;
         s->phiStepBits[i] = 0;
         s->phiHasStep[i] = false;
         s->phiInitV[i] = null;
+        s->phiGeo[i] = false;
+        s->geoA[i] = null;
+        s->geoB[i] = null;
+        s->geoQ[i] = null;
     }
     for (u32 pi = 0; pi < nphi; pi++)
     {
@@ -974,13 +1073,37 @@ bool tryLoop(Scev* s, IrLoop* lp)
         Lin ln;
         ln.cP = null; ln.A = null; ln.B = null;
         if (!linExtract(s, &upd->base, pv, &ln, 0)) { freeLoopScratch(s); return false; }
-        if (!planIsConstVal(ln.cP, 1)) { freeLoopScratch(s); return false; }
-        if (!planIsZero(ln.A) && pv->type->width != ivPhi->type->width)
+        if (planIsConstVal(ln.cP, 1))
+        {
+            if (!planIsZero(ln.A) && pv->type->width != ivPhi->type->width)
+            { freeLoopScratch(s); return false; }
+            Affine af;
+            af.A = ln.A;
+            af.B = ln.B;
+            s->affs[pi] = af;
+            continue;
+        }
+        // geometric recurrence: update is a*pv + (A*iv + B) with a,A,B
+        // loop invariant. Writing iv_k = start + step*k the increment
+        // is P + Q*k with P = A*start+B, Q = A*step, so the exit value
+        // is a^N*init + P*G(N) + Q*K(N) for the power sums
+        // G(N) = sum a^i and K(N) = sum k*a^(N-1-k) — emitted by
+        // unrolled ternary exponentiation, needs const trip count.
+        if (!planIsInvariantPlan(s, ln.cP, 0) ||
+            !planIsInvariantPlan(s, ln.A, 0) ||
+            !planIsInvariantPlan(s, ln.B, 0) ||
+            pv->type->width != ivPhi->type->width)
         { freeLoopScratch(s); return false; }
-        Affine af;
-        af.A = ln.A;
-        af.B = ln.B;
-        s->affs[pi] = af;
+        if (!s->geoNComputed)
+        {
+            s->geoNComputed = true;
+            s->geoNValid = constTripN(s, &s->geoN);
+        }
+        if (!s->geoNValid) { freeLoopScratch(s); return false; }
+        s->phiGeo[pi] = true;
+        s->geoA[pi] = ln.cP;
+        s->geoB[pi] = ln.B;
+        s->geoQ[pi] = ln.A;
     }
 
     // escapee scan: in-loop values used outside
@@ -1106,6 +1229,57 @@ bool tryLoop(Scev* s, IrLoop* lp)
             IrValue* stepA = adaptTo(s, s->ivStepC, pty);
             IrValue* m = &emitBin(s, IrOpcode::Mul, pty, stepA, tca)->base;
             s->ivExit[pi] = &emitBin(s, IrOpcode::Add, pty, s->ivStart, m)->base;
+            continue;
+        }
+        if (s->phiGeo[pi])
+        {
+            /* g_N = a^N*init + b*S(N), S(N) = sum_{i<N} a^i. Binary
+             * exponentiation on the pair (a^e, S(e)) — about 3*log2(N)
+             * insts regardless of N. All arithmetic is in pty width,
+             * so the closed form is exact mod 2^w. */
+            if (s->geoN == 0)
+            {
+                s->ivExit[pi] = init;
+                continue;
+            }
+            IrValue* av = emitPlan(s, s->geoA[pi], pty, 0);
+            if (av == null) { freeLoopScratch(s); return false; }
+            IrValue* accA = s->ctx->constInt(pty, 1);
+            IrValue* accS = s->ctx->constInt(pty, 0);
+            IrValue* bsA = av;
+            IrValue* bsS = s->ctx->constInt(pty, 1);
+            u64 e = s->geoN;
+            while (e != 0)
+            {
+                if ((e & 1) != 0)
+                {
+                    /* acc covers m iters, base the next 2^j: composed
+                     * (A,S) = (bsA*accA, bsA*accS + bsS) */
+                    IrValue* t = &emitBin(s, IrOpcode::Mul, pty, bsA, accS)->base;
+                    accS = &emitBin(s, IrOpcode::Add, pty, t, bsS)->base;
+                    accA = &emitBin(s, IrOpcode::Mul, pty, bsA, accA)->base;
+                }
+                e >>= 1;
+                if (e != 0)
+                {
+                    /* square the base block: A' = A^2,
+                     * S' = S*(1+A) — S(2e) = S(e)*(1+a^e) */
+                    IrValue* nA = &emitBin(s, IrOpcode::Mul, pty, bsA, bsA)->base;
+                    IrValue* oneP = &emitBin(s, IrOpcode::Add, pty, bsA,
+                        s->ctx->constInt(pty, 1))->base;
+                    bsS = &emitBin(s, IrOpcode::Mul, pty, bsS, oneP)->base;
+                    bsA = nA;
+                }
+            }
+            IrValue* res = &emitBin(s, IrOpcode::Mul, pty, accA, init)->base;
+            if (!planIsZero(s->geoB[pi]))
+            {
+                IrValue* bv = emitPlan(s, s->geoB[pi], pty, 0);
+                if (bv == null) { freeLoopScratch(s); return false; }
+                IrValue* t2 = &emitBin(s, IrOpcode::Mul, pty, bv, accS)->base;
+                res = &emitBin(s, IrOpcode::Add, pty, res, t2)->base;
+            }
+            s->ivExit[pi] = res;
             continue;
         }
         Affine* af = &s->affs[pi];
