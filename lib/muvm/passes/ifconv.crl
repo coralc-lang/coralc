@@ -32,7 +32,7 @@
 
 import muvm::passes::common { gVerbose };
 import muvm::irOps { IrOpcode };
-import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind };
+import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, irTypeEqual };
 import muvm::irMetadata { funcParamDerefBytes };
 import std::mman { alloc, dealloc };
 
@@ -352,6 +352,144 @@ pub struct IfConvPass
         return true;
     }
 
+    // Ret-diamond variant of tryBlock: T ends `cond_br %c, A, B` where
+    // both arms end in `ret` instead of branching to a join. No phi
+    // merge exists, so the fold emits `ret select(%c, va, vb)` — the
+    // same speculation rules apply to the arm bodies. LLVM's
+    // SimplifyCFG folds this shape; without it `if (x) return a;
+    // return b` survives as two return blocks at every opt level.
+    bool tryRetDiamond(IrFunc* func, IrBlock* t)
+    {
+        if (t == null || t->ninsts == 0) return false;
+        IrInst* term = t->insts[t->ninsts - 1];
+        if (term == null || term->opcode != IrOpcode::CondBr) return false;
+        if (term->nops < 3) return false;
+        IrValue* cond = term->ops[0];
+        IrBlock* a = (IrBlock*)term->ops[1];
+        IrBlock* b = (IrBlock*)term->ops[2];
+        if (a == null || b == null || a == b || a == t || b == t) return false;
+
+        // Arms: single pred (T), no successors, terminator is ret.
+        if (a->npreds != 1 || a->preds[0] != t) return false;
+        if (b->npreds != 1 || b->preds[0] != t) return false;
+        if (a->nsuccs != 0 || b->nsuccs != 0) return false;
+        if (a->ninsts == 0 || b->ninsts == 0) return false;
+        IrInst* ta = a->insts[a->ninsts - 1];
+        IrInst* tb = b->insts[b->ninsts - 1];
+        if (ta == null || ta->opcode != IrOpcode::Ret) return false;
+        if (tb == null || tb->opcode != IrOpcode::Ret) return false;
+        if (ta->nops > 1 || tb->nops > 1) return false;
+
+        IrValue* va = ta->nops > 0 ? ta->ops[0] : null;
+        IrValue* vb = tb->nops > 0 ? tb->ops[0] : null;
+        // Both void, or both valued with the same type.
+        if ((va == null) != (vb == null)) return false;
+        if (va != null && va->type != null && vb->type != null &&
+            !irTypeEqual(va->type, vb->type)) return false;
+
+        // Cascade guard: this fold feeds the merged value through a
+        // select inside the arm block. If that arm's ret value is
+        // itself such a select, folding again would unwind an entire
+        // if/else-if chain into one linear select chain — the shape
+        // ifswitch exists to prevent. Cap the fold at one level.
+        if (va != null && va->kind == IrValueKind::Inst)
+        {
+            IrInst* vd = (IrInst*)va;
+            if (vd->opcode == IrOpcode::Select && vd->instParent() == a) return false;
+        }
+        if (vb != null && vb->kind == IrValueKind::Inst)
+        {
+            IrInst* vd = (IrInst*)vb;
+            if (vd->opcode == IrOpcode::Select && vd->instParent() == b) return false;
+        }
+
+        if (!self.armMovable(a) || !self.armMovable(b)) return false;
+
+        // 1. Move arm insts into T before the terminator (ret stays).
+        for (u32 arm = 0; arm < 2; arm++)
+        {
+            IrBlock* src = arm == 0 ? a : b;
+            while (src->ninsts > 1)
+            {
+                IrInst* mv = src->insts[0];
+                mv->detach();
+                t->insertBefore(mv, term);
+            }
+        }
+
+        // 2. Fold the two return values into one select when needed.
+        IrValue* res = va;
+        if (va != null && va != vb)
+        {
+            IrValue** ops = alloc<IrValue*>((usize)3);
+            ops[0] = cond;
+            ops[1] = va;
+            ops[2] = vb;
+            IrInst* sel = self.ctx->createInst(IrOpcode::Select, va->type, ops, 3, 0, 0);
+            dealloc<IrValue*>(ops);
+            for (u32 oi = 0; oi < sel->nops; oi++)
+                if (sel->ops[oi] != null) sel->ops[oi]->addUser(sel);
+            t->insertBefore(sel, term);
+            res = &sel->base;
+        }
+
+        // 3. T's cond_br becomes `ret res` (or bare `ret` for void).
+        IrValue** rops = alloc<IrValue*>((usize)(res != null ? 1u : 0u));
+        if (res != null) rops[0] = res;
+        IrInst* ret = self.ctx->createInst(IrOpcode::Ret,
+            res != null ? res->type : self.ctx->tyVoid(), rops,
+            res != null ? 1u : 0u, 0, 0);
+        dealloc<IrValue*>(rops);
+        if (res != null) res->addUser(ret);
+        term->detach();
+        term->erase();
+        t->addInst(ret);
+        for (u32 arm = 0; arm < 2; arm++)
+        {
+            IrBlock* src = arm == 0 ? a : b;
+            t->removeSucc(src);
+            src->removePred(t);
+        }
+
+        // 4. Drop the arm blocks (only their ret remains).
+        for (u32 arm = 0; arm < 2; arm++)
+        {
+            IrBlock* src = arm == 0 ? a : b;
+            for (u32 u = 0; u < func->nblocks; u++)
+            {
+                if (func->blocks[u] != src) continue;
+                for (u32 j = 0; j < src->ninsts; j++)
+                    if (src->insts[j] != null) src->insts[j]->erase();
+                func->removeBlock(src);
+                break;
+            }
+        }
+        return true;
+    }
+
+    // Scan for ret-diamonds only. Runs as a separate late pass (after
+    // ifswitch) — folding these early would collapse the tail of an
+    // icmp eq/ne chain into a select, truncating the chain before
+    // ifswitch can merge it into a Switch and cascading the whole
+    // decision tree into a linear select chain.
+    bool runRet(IrFunc* func)
+    {
+        if (func == null) return false;
+        self.curFunc = func;
+        bool changed = false;
+        for (u32 bi = 0; bi < func->nblocks; bi++)
+        {
+            IrBlock* bb = func->blocks[bi];
+            if (bb == null) continue;
+            if (self.tryRetDiamond(func, bb))
+            {
+                changed = true;
+                bi = 0;   // block array shifted — restart
+            }
+        }
+        return changed;
+    }
+
     bool run(IrFunc* func)
     {
         if (func == null) return false;
@@ -377,4 +515,15 @@ pub bool muvmPassIfConv(IrFunc* func, void* userdata)
     if (func == null || ctx == null) return false;
     IfConvPass pass = IfConvPass::new(ctx);
     return pass.run(func);
+}
+
+// Late ifconv slot: ret-diamond folding only. Scheduled after
+// ifswitch so icmp test chains become Switch insts before any
+// ret-arm collapse can eat their tail.
+pub bool muvmPassIfConvRet(IrFunc* func, void* userdata)
+{
+    IrContext* ctx = (IrContext*)userdata;
+    if (func == null || ctx == null) return false;
+    IfConvPass pass = IfConvPass::new(ctx);
+    return pass.runRet(func);
 }

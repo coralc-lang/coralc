@@ -5,4 +5,4 @@
 # expected/ remain untouched.
 set -u
 cd "$(dirname "$0")"
-MODE=module CASES=cases_module EXTRA_CASES= EXPECTED=expected_module OUT=output_module exec ./run.sh "$@"
+MODE=module CASES=cases/cases_module EXTRA_CASES= EXPECTED=expected_module OUT=output_module exec ./run.sh "$@"
