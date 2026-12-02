@@ -81,6 +81,26 @@ pub struct MemIdiomPass
         return true;
     }
 
+    // strip pointer-to-pointer bitcasts: they preserve the address, so
+    // the peeled root is interchangeable for invariance checks and for
+    // the emitted intrinsic argument (which must dominate the
+    // preheader — an in-loop bitcast does not)
+    IrValue* peelPtrBitcast(IrValue* v)
+    {
+        while (v != null && v->kind == IrValueKind::Inst)
+        {
+            IrInst* d = (IrInst*)v;
+            if (d->opcode != IrOpcode::Bitcast || d->nops < 1) break;
+            IrType* rt = d->base.type;
+            IrType* ot = d->ops[0] != null ? d->ops[0]->type : null;
+            if (rt == null || ot == null ||
+                rt->kind != IrTypeKind::Ptr || ot->kind != IrTypeKind::Ptr)
+                break;
+            v = d->ops[0];
+        }
+        return v;
+    }
+
     // int type byte width, 0 when not a plain int
     u32 intBytes(IrType* t)
     {
@@ -220,11 +240,22 @@ pub struct MemIdiomPass
                         exitBr = inst;
                     },
                     IrOpcode::Br => {},
-                    IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext |
-                    IrOpcode::Bitcast => {
+                    IrOpcode::Trunc | IrOpcode::Zext | IrOpcode::Sext => {
                         /* casts are fine only when their operand is
                          * loop-invariant (e.g. fill-value narrowing) */
                         if (inst->nops < 1 || !self.isInvariant(lp, inst->ops[0])) { bad = true; }
+                    },
+                    IrOpcode::Bitcast => {
+                        /* ptr->ptr bitcasts preserve the address and are
+                         * peeled when resolving the memory operands;
+                         * other bitcasts need an invariant operand */
+                        if (inst->nops < 1) { bad = true; break; }
+                        IrType* bt = inst->base.type;
+                        IrType* bot = inst->ops[0] != null ? inst->ops[0]->type : null;
+                        bool p2p = bt != null && bot != null &&
+                            bt->kind == IrTypeKind::Ptr &&
+                            bot->kind == IrTypeKind::Ptr;
+                        if (!p2p && !self.isInvariant(lp, inst->ops[0])) { bad = true; }
                     },
                     else => { bad = true; },
                 }
@@ -245,19 +276,34 @@ pub struct MemIdiomPass
             if (load != null || nGep != 1) return false;
         }
 
-        /* exit test: icmp ult iv, bound feeding the condbr; continue
-         * on true for Ult, on false for Uge (swapped arms) */
+        /* exit test: icmp ult/ule/slt/sle iv, bound feeding the
+         * condbr; continue on true for the strict preds, on false for
+         * the swapped (uge/uge-style) arms. Signed bounds need a
+         * max(0, n) guard on the emitted count — a nonpositive bound
+         * runs zero iterations but would sign-extend to a huge u64
+         * count. */
         IrICmpPred cp = exitCmp->icmpPred;
         bool contOnTrue;
-        if (cp == IrICmpPred::Ult && exitCmp->nops == 2 &&
-            exitCmp->ops[0] == (IrValue*)ivPhi)
+        bool boundSigned = false;
+        if (exitCmp->nops != 2 || exitCmp->ops[0] != (IrValue*)ivPhi)
+            return false;
+        if (cp == IrICmpPred::Ult)
         {
             contOnTrue = true;
         }
-        else if (cp == IrICmpPred::Uge && exitCmp->nops == 2 &&
-                 exitCmp->ops[0] == (IrValue*)ivPhi)
+        else if (cp == IrICmpPred::Uge)
         {
             contOnTrue = false;
+        }
+        else if (cp == IrICmpPred::Slt)
+        {
+            contOnTrue = true;
+            boundSigned = true;
+        }
+        else if (cp == IrICmpPred::Sge)
+        {
+            contOnTrue = false;
+            boundSigned = true;
         }
         else return false;
 
@@ -316,9 +362,13 @@ pub struct MemIdiomPass
         }
 
         /* ---- shape checks on the memory ops ---- */
-        /* store ptr must be an iv-indexed gep; collect gep bases */
+        /* store ptr must be an iv-indexed gep (possibly behind ptr
+        * bitcasts — the frontend emits gep(array-ptr) bitcast back to
+        * the element pointer type); collect gep bases */
         IrInst* storeGep = null;
         IrInst* srcGep = null;
+        IrValue* storePtrRoot = store->ops[1];
+        IrValue* loadPtrRoot = isMemcpy && load != null ? load->ops[0] : null;
         for (u32 bi = 0; bi < lp->nblocks; bi++)
         {
             IrBlock* b = lp->blocks[bi];
@@ -326,8 +376,8 @@ pub struct MemIdiomPass
             {
                 IrInst* g = b->insts[ii];
                 if (g->opcode != IrOpcode::Gep) continue;
-                if (store->ops[1] == (IrValue*)g) storeGep = g;
-                if (isMemcpy && load != null && load->ops[0] == (IrValue*)g) srcGep = g;
+                if (self.peelPtrBitcast(storePtrRoot) == (IrValue*)g) storeGep = g;
+                if (isMemcpy && self.peelPtrBitcast(loadPtrRoot) == (IrValue*)g) srcGep = g;
             }
         }
         if (storeGep == null) return false;
@@ -385,8 +435,10 @@ pub struct MemIdiomPass
             if (root->type == null || root->type->kind != IrTypeKind::Int)
                 return false;
         }
-        if (!self.isInvariant(lp, storeGep->ops[0])) return false;
-        if (isMemcpy && !self.isInvariant(lp, srcGep->ops[0])) return false;
+        IrValue* dstBase = self.peelPtrBitcast(storeGep->ops[0]);
+        IrValue* srcBase = isMemcpy ? self.peelPtrBitcast(srcGep->ops[0]) : null;
+        if (!self.isInvariant(lp, dstBase)) return false;
+        if (isMemcpy && !self.isInvariant(lp, srcBase)) return false;
 
         /* ---- emit the call in the preheader ---- */
         str INTR_NAME = isMemcpy ? "__muvm_intrinsic_memcpy"
@@ -426,12 +478,20 @@ pub struct MemIdiomPass
         IrInst* preTerm = pre->terminator();
         b.pos(pre, preTerm);
 
-        /* nbytes = bound * elemBytes (bound widened to i64) */
+        /* nbytes = bound * elemBytes (bound widened to i64; signed
+         * bounds first clamp to max(0, n) — see pred comment) */
         IrValue* n64 = bound;
         if (bound->type != null && bound->type->width < 64)
-            n64 = (IrValue*)b.zext(bound, ty64);
+            n64 = (IrValue*)(boundSigned ? b.sext(bound, ty64)
+                                      : b.zext(bound, ty64));
         else if (bound->type != null && bound->type->width > 64)
             return false;
+        if (boundSigned)
+        {
+            IrValue* zero = self.ctx->constInt(ty64, 0);
+            IrValue* pos = (IrValue*)b.icmp(IrICmpPred::Sgt, n64, zero);
+            n64 = (IrValue*)b.select(pos, n64, zero);
+        }
         IrValue* nbytes = n64;
         if (elemBytes != 1)
         {
@@ -441,10 +501,10 @@ pub struct MemIdiomPass
 
         IrValue*[3] args;
         u32 nargs = 0;
-        args[nargs++] = storeGep->ops[0]; /* dst base (iv starts at 0) */
+        args[nargs++] = dstBase; /* dst base (iv starts at 0) */
         if (isMemcpy)
         {
-            args[nargs++] = srcGep->ops[0];
+            args[nargs++] = srcBase;
         }
         else
         {
