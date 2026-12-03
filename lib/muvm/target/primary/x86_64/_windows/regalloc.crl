@@ -135,15 +135,12 @@ pub void runRegAlloc(WinEmitCtx* ctx)
     i32* argT = alloc<i32>((usize)n);
     /* same for a vreg whose only use is a scalar ret value -> rax */
     i32* retT = alloc<i32>((usize)n);
-    /* positions of call instructions — values live across them must
-     * not sit in caller-saved regs */
-    u32* callPos = alloc<u32>((usize)nb * 8 + 16);
-    u8* callB = alloc<u8>((usize)nb * 8 + 16);
-    /* positions of rax:rdx-clobbering insts (div/rem/mulhi) — a
-     * call-arg vreg remapped into rdx must not span one */
-    u32* rdxPos = alloc<u32>((usize)nb * 8 + 16);
-    u32 ncall = 0;
-    u32 nrdx = 0;
+    /* call/asm/atomic/gc and rax:rdx-clobber positions used to feed
+     * scalar defPos/lastUse range checks — those can't see
+     * loop-carried liveness, so they were replaced by the
+     * live-across-clobber bitmaps computed after the liveness
+     * fixpoint below. fnAsmB survives: the prologue must save rbx
+     * whenever any inline asm writes it, live range or not. */
     bool fnAsmB = false;
     for (u32 i = 0; i < n; i++)
     {
@@ -161,29 +158,9 @@ pub void runRegAlloc(WinEmitCtx* ctx)
         {
             IrInst* inst = bb->insts[ii];
             if (inst == null) { pos++; continue; }
-            if ((inst->opcode == IrOpcode::Call || inst->opcode == IrOpcode::InlineAsm ||
-                 inst->opcode == IrOpcode::GcRoot || inst->opcode == IrOpcode::GcWriteBarrier ||
-                 inst->opcode == IrOpcode::GcSafepoint || irOpcodeIsAtomic(inst->opcode) ||
-                 /* Fma lowers to a libm call when the target lacks FMA3 */
-                 (inst->opcode == IrOpcode::Fma && !hostHasFma())) && ncall < nb * 8 + 16)
-            {
-                callPos[ncall] = pos;
-                u8 clobB = 0;
-                if (inst->opcode == IrOpcode::InlineAsm &&
-                    asmClobbersCalleeSaved(inst->asmConstraints))
-                {
-                    clobB = 1;
-                    fnAsmB = true;
-                }
-                callB[ncall] = clobB;
-                ncall++;
-            }
-            if ((inst->opcode == IrOpcode::UDiv || inst->opcode == IrOpcode::SDiv ||
-                 inst->opcode == IrOpcode::URem || inst->opcode == IrOpcode::SRem ||
-                 inst->opcode == IrOpcode::MulHi || inst->opcode == IrOpcode::SMulHi ||
-                 inst->opcode == IrOpcode::VecDiv) &&
-                nrdx < nb * 8 + 16)
-                rdxPos[nrdx++] = pos;
+            if (inst->opcode == IrOpcode::InlineAsm &&
+                asmClobbersCalleeSaved(inst->asmConstraints))
+                fnAsmB = true;
             /* call-arg coalescing: remember which ABI reg each integer
              * register-arg operand would prefer (validated post-color
              * by nuses==1 + adjacency + rdx-span checks) */
@@ -325,6 +302,105 @@ pub void runRegAlloc(WinEmitCtx* ctx)
             }
             if (outDiff) changed = true;
         }
+    }
+
+    /* live-across-clobber sets, computed with the same live-set
+     * semantics the adjacency walk uses. Scalar defPos/lastUse
+     * positions cannot express loop-carried liveness: a value defined
+     * in a late-ordered block and consumed through a phi on an
+     * early-ordered header has lastUse < the clobbering inst's
+     * position yet is live across it — exactly the shape that let
+     * `i = i + 1`'s sum sit in a caller-saved arg reg over a _trap
+     * call and spin forever. Walk each block backwards; at every
+     * call-class inst union the live-after set into callCross (and
+     * callBCross when the asm writes callee-saved regs), at every
+     * rax:rdx-clobbering inst union into rdxCross. The clobbering
+     * inst's own def is masked out — a call result isn't live
+     * "across" itself. */
+    u64* callCross = alloc<u64>((usize)words);
+    u64* callBCross = alloc<u64>((usize)words);
+    u64* rdxCross = alloc<u64>((usize)words);
+    for (usize i = 0; i < (usize)words; i++)
+    { callCross[i] = 0; callBCross[i] = 0; rdxCross[i] = 0; }
+    {
+        u64* cur = alloc<u64>((usize)words);
+        for (u32 b = 0; b < nb; b++)
+        {
+            IrBlock* bb = func->blocks[b];
+            if (bb == null) continue;
+            for (u32 w = 0; w < words; w++)
+                cur[w] = liveOut[(usize)b * (usize)words + (usize)w];
+            for (u32 ii = bb->ninsts; ii > 0; ii--)
+            {
+                IrInst* inst = bb->insts[ii - 1];
+                if (inst == null) continue;
+                bool isCall = inst->opcode == IrOpcode::Call ||
+                    inst->opcode == IrOpcode::InlineAsm ||
+                    inst->opcode == IrOpcode::GcRoot ||
+                    inst->opcode == IrOpcode::GcWriteBarrier ||
+                    inst->opcode == IrOpcode::GcSafepoint ||
+                    irOpcodeIsAtomic(inst->opcode) ||
+                    /* Fma lowers to a libm call when the target lacks FMA3 */
+                    (inst->opcode == IrOpcode::Fma && !hostHasFma());
+                bool isRdx = inst->opcode == IrOpcode::UDiv ||
+                    inst->opcode == IrOpcode::SDiv ||
+                    inst->opcode == IrOpcode::URem ||
+                    inst->opcode == IrOpcode::SRem ||
+                    inst->opcode == IrOpcode::MulHi ||
+                    inst->opcode == IrOpcode::SMulHi ||
+                    inst->opcode == IrOpcode::VecDiv;
+                i32 did = -1;
+                if (instHasDef(inst))
+                    did = vmapFind(&ctx->vmap, &inst->base);
+                if (isCall || isRdx)
+                {
+                    u32 dv = did >= 0 ? (u32)did : 0xFFFFFFFFu;
+                    bool clobB = isCall && inst->opcode == IrOpcode::InlineAsm &&
+                        asmClobbersCalleeSaved(inst->asmConstraints);
+                    for (u32 w = 0; w < words; w++)
+                    {
+                        u64 live = cur[w];
+                        if (dv != 0xFFFFFFFFu && w == (dv >> 6))
+                            live &= ~((u64)1 << (u64)(dv & 63));
+                        if (isCall)
+                        {
+                            callCross[w] |= live;
+                            if (clobB) callBCross[w] |= live;
+                        }
+                        if (isRdx) rdxCross[w] |= live;
+                    }
+                }
+                /* live-set update: drop the def, add operand uses —
+                 * same rules as the adjacency walk, including the
+                 * fused icmp->condbr operand extension so values the
+                 * branch re-reads aren't dropped early */
+                if (did >= 0 && (u32)did < n)
+                    cur[(usize)did >> 6] &= ~((u64)1 << (u64)(did & 63));
+                for (u32 k = 0; k < inst->nops; k++)
+                {
+                    IrValue* ov = inst->ops[k];
+                    if (!isVRegOperand(ov)) continue;
+                    i32 ovv = vmapFind(&ctx->vmap, ov);
+                    if (ovv >= 0 && (u32)ovv < n)
+                        cur[(usize)ovv >> 6] |= (u64)1 << (u64)(ovv & 63);
+                }
+                if (inst->opcode == IrOpcode::CondBr && inst->nops > 0 &&
+                    inst->ops[0] != null && inst->ops[0]->kind == IrValueKind::Inst &&
+                    ((IrInst*)inst->ops[0])->opcode == IrOpcode::ICmp)
+                {
+                    IrInst* fic = (IrInst*)inst->ops[0];
+                    for (u32 k = 0; k < fic->nops; k++)
+                    {
+                        IrValue* ov = fic->ops[k];
+                        if (!isVRegOperand(ov)) continue;
+                        i32 ovv = vmapFind(&ctx->vmap, ov);
+                        if (ovv >= 0 && (u32)ovv < n)
+                            cur[(usize)ovv >> 6] |= (u64)1 << (u64)(ovv & 63);
+                    }
+                }
+            }
+        }
+        dealloc<u64>(cur);
     }
 
     /* ---- interference from live sets (precise, no interval holes)
@@ -509,39 +585,29 @@ pub void runRegAlloc(WinEmitCtx* ctx)
             u32 tsz = typeSizeBytes(ctx->vregs[v].type);
             if (tsz > 8) szs[v] = tsz;
         }
+        u32 vw = v >> 6;
+        u64 vbit = (u64)1 << (u64)(v & 63);
         /* values live across calls: gpr -> callee-saved class (3),
-         * xmm -> spill (caller-saved on SysV) */
+         * xmm -> spill (caller-saved on SysV). callCross/callBCross
+         * are precise live sets — see the bitmap pass above. */
         if (klass[v] != 2)
         {
-            for (u32 ci = 0; ci < ncall; ci++)
+            bool xc = (callCross[vw] & vbit) != 0;
+            bool xb = (callBCross[vw] & vbit) != 0;
+            if (xc || xb)
             {
-                if (lastUse[v] != 0xFFFFFFFFu &&
-                    (defPos[v] == 0xFFFFFFFFu || callPos[ci] > defPos[v]) &&
-                    callPos[ci] < lastUse[v])
-                {
-                    /* asm "b"-constraint destroys rbx: the callee-saved
-                     * pool is exactly where rbx lives, so live-across
-                     * values must spill instead */
-                    klass[v] = (callB[ci] != 0) ? (u8)2 :
-                        ((klass[v] == 1) ? (u8)2 : (u8)3);
-                    break;
-                }
+                /* asm "b"-constraint destroys rbx: the callee-saved
+                 * pool is exactly where rbx lives, so live-across
+                 * values must spill instead */
+                klass[v] = (xb || klass[v] == 1) ? (u8)2 : (u8)3;
             }
         }
         /* div/rem/mulhi/vecdiv write rax:rdx without preserving
          * either and are NOT call barriers — a gpr value live across
          * one must leave the caller-saved pool. klass 3 (callee-
          * saved) is untouched by div; xmm values are unaffected. */
-        if (klass[v] == 0)
-        {
-            for (u32 di = 0; di < nrdx; di++)
-            {
-                if (lastUse[v] != 0xFFFFFFFFu &&
-                    (defPos[v] == 0xFFFFFFFFu || rdxPos[di] > defPos[v]) &&
-                    rdxPos[di] < lastUse[v])
-                { klass[v] = (u8)3; break; }
-            }
-        }
+        if (klass[v] == 0 && (rdxCross[v >> 6] & vbit) != 0)
+        { klass[v] = (u8)3; }
         prefer[v] = -1;
     }
     /* prefer hints from the earlier walk (ops[0] coalesce candidates) */
@@ -670,12 +736,11 @@ pub void runRegAlloc(WinEmitCtx* ctx)
         if (conf) continue;
         if (tgt == (i32)regs::RDX || tgt == (i32)regs::RAX)
         {
-            /* div/rem/mulhi write rax:rdx without preserving either */
-            u32 lo = defPos[v] + 1;
-            u32 hi = lastUse[v];
-            for (u32 di = 0; di < nrdx; di++)
-                if (rdxPos[di] >= lo && rdxPos[di] < hi) { conf = true; break; }
-            if (conf) continue;
+            /* div/rem/mulhi write rax:rdx without preserving either;
+             * rdxCross is the precise live-across set (nuses==1 above
+             * makes "live after a div" == "a div sits between def and
+             * the single use") */
+            if ((rdxCross[v >> 6] & ((u64)1 << (u64)(v & 63))) != 0) continue;
         }
         physOut[v] = tgt;
         if (bigFn)
@@ -749,8 +814,8 @@ pub void runRegAlloc(WinEmitCtx* ctx)
     dealloc<u32>(succOff); dealloc<u32>(succIdx);
     dealloc<u64>(useB); dealloc<u64>(defB);
     dealloc<u64>(liveIn); dealloc<u64>(liveOut);
-    dealloc<u32>(defPos); dealloc<u32>(lastUse); dealloc<u32>(callPos);
-    dealloc<u8>(callB); dealloc<u32>(nuses); dealloc<i32>(argT);
-    dealloc<i32>(retT); dealloc<u32>(rdxPos);
+    dealloc<u32>(defPos); dealloc<u32>(lastUse); dealloc<u32>(nuses); dealloc<i32>(argT);
+    dealloc<i32>(retT);
+    dealloc<u64>(callCross); dealloc<u64>(callBCross); dealloc<u64>(rdxCross);
 }
 
