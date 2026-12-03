@@ -31,7 +31,7 @@ use ast {
     decl { Decl, DeclKind, File, Param, ATTR_FREESTANDING }
 };
 use common::slice { Slice };
-import muvm::irtypes { IrContext, IrModule, IrFunc, IrBlock, IrValue, IrValueKind, IrType, IrTypeKind, IrGlobal, irCtxCreate, irCtxDestroy };
+import muvm::irtypes { IrContext, IrModule, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind, IrGlobal, IrStringConst, IrStructConst, IrArrayConst, IrStructType, irCtxCreate, irCtxDestroy };
 import muvm::irOps { IrICmpPred };
 import muvm::irBuilder { IrBuilder };
 import muvm::irPrinter { IrPrinter };
@@ -39,7 +39,7 @@ import muvm::passes::diagnostics::safety { muvmPassSafety };
 import muvm::muvm { muvmCompileAsm, muvmOptions, MuvmOptions, OptLevel, CallingConvention, muvmCCId,
                   muvmOptimizeModule, muvmEmitModuleAsmForTarget, muvmTargetFromCC, MuvmTarget,
                   muvmTargetIsImplemented };
-import std::mman { alloc, dealloc, zero };
+import std::mman { alloc, dealloc, zero, copy };
 import platform::libc { printf };
 import std::string { String };
 
@@ -475,42 +475,62 @@ void muvQueueInstMethods(Muv* w, NodeId* methods, u32 mlen, Str iown, IrType* se
         k++;
     }
 }
-/* ── multi-TU partition (Rust-CGU model) ───────────────────────
- * decls group by home file (locFile); a file owning more than 400
- * code decls sub-shards by decl hash (
- mono instances hash-shard across ALL TUs so generic
- * code spreads evenly instead of piling into std's modules. */
+/* ── multi-TU partition (clang model: one TU per source file, large
+ * files split into contiguous decl ranges — never hash-scattered) ── */
 
-/* decl-hash bucket inside file lf's shard range — FNV-1a over node
- * index + file id, */
-u32 muvDeclShard(Muv* w, NodeId id, u32 lf)
+/* method decl nodes owned by d — payload arrays only, no type
+ * resolution (partition stamping needs just the NodeIds) */
+void muvDeclMethodNodes(Decl* d, NodeId** methods, u32* mlen)
 {
-    u32 sc = 1;
-    if (w->fileShards != null && lf <= w->maxFid) sc = w->fileShards[lf];
-    if (sc <= 1) return 0;
-    u64 h = 1469598103934665603u;
-    u32 v = id.index;
-    u32 s = 0;
-    while (s < 4)
+    *methods = null;
+    *mlen = 0;
+    if (d->kind.tag == DeclKind::Struct)
     {
-        h = (h ^ (u64)(v & 255u)) * 1099511628211u;
-        v >>= 8;
-        s++;
+        *methods = d->kind.payload.Struct.methods;
+        *mlen = d->kind.payload.Struct.methodsLen;
     }
-    h = (h ^ (u64)lf) * 1099511628211u;
-    return (u32)(h % (u64)sc);
+    else if (d->kind.tag == DeclKind::Union)
+    {
+        *methods = d->kind.payload.Union.methods;
+        *mlen = d->kind.payload.Union.methodsLen;
+    }
+    else if (d->kind.tag == DeclKind::Variant)
+    {
+        *methods = d->kind.payload.Variant.methods;
+        *mlen = d->kind.payload.Variant.methodsLen;
+    }
+    else if (d->kind.tag == DeclKind::Extend)
+    {
+        *methods = d->kind.payload.Extend.methods;
+        *mlen = d->kind.payload.Extend.methodsLen;
+    }
+    else if (d->kind.tag == DeclKind::ExtendTrait)
+    {
+        *methods = d->kind.payload.ExtendTrait.methods;
+        *mlen = d->kind.payload.ExtendTrait.methodsLen;
+    }
+}
+
+/* TU owning decl `id`; 0xFFFFFFFF when the decl has no code-owning
+ * home (non-decl nodes, decls outside file->decls, files with no
+ * code decls). declTu is stamped by generateMuvm's partition pass. */
+u32 muvTuOfDeclOpt(Muv* w, NodeId id)
+{
+    if (w->declTu != null && id.index < w->declTuLen)
+    {
+        u32 t = w->declTu[id.index];
+        if (t != 0xFFFFFFFFu) return t;
+    }
+    return 0xFFFFFFFFu;
 }
 
 /* TU owning decl `id`; 0 when partitioning is off or the decl has
- * no code-owning file (non-decl nodes, files with no code decls) */
+ * no code-owning file */
 u32 muvTuOfDecl(Muv* w, NodeId id)
 {
-    if (w->tuCount <= 1 || w->fileTuBase == null) return 0;
-    Node* n = muvNode(w, id);
-    if (n->kind.tag != NodeKind::Decl) return 0;
-    u32 lf = locFile(n->loc);
-    if (lf > w->maxFid || w->fileShards == null || w->fileShards[lf] == 0) return 0;
-    return w->fileTuBase[lf] + muvDeclShard(w, id, lf);
+    if (w->tuCount <= 1) return 0;
+    u32 t = muvTuOfDeclOpt(w, id);
+    return t == 0xFFFFFFFFu ? 0 : t;
 }
 
 u32 muvFnvBytes(str s)
@@ -525,11 +545,19 @@ u32 muvFnvBytes(str s)
     return (u32)h;
 }
 
-/* mono-instance TU: hash of the instance's symbol/name across the
- * whole TU space (not per-file) for statistical balance */
-u32 muvInstTu(Muv* w, str key)
+/* mono-instance TU: the instance lands in the TU of the file that
+ * declares its generic — all instantiations of a decl stay with it
+ * (module locality, like rustc keeping mono items near their
+ * definition). Decls with no code-owning home fall back to a name
+ * hash so they still spread across the TU space. */
+u32 muvInstTu(Muv* w, MonoInstance* inst, str key)
 {
     if (w->tuCount <= 1) return 0;
+    if (inst != null)
+    {
+        u32 t = muvTuOfDeclOpt(w, inst->declaration);
+        if (t != 0xFFFFFFFFu) return t;
+    }
     return muvFnvBytes(key) % w->tuCount;
 }
 
@@ -542,6 +570,159 @@ u32 muvOwnerMethodCount(Decl* d)
     if (d->kind.tag == DeclKind::Extend) return d->kind.payload.Extend.methodsLen;
     if (d->kind.tag == DeclKind::ExtendTrait) return d->kind.payload.ExtendTrait.methodsLen;
     return 0;
+}
+
+/* ── per-TU use collection ─────────────────────────────────────
+ * Each TU's IrModule carries only the entities its own funcs and
+ * globals reference — strings, extern decls, struct layouts — instead
+ * of replicating the whole program's tables into every TU (which made
+ * every object emit the full .rodata and paid O(strings²) dedup per
+ * TU). Dedup rides on IrValue.valData stamped with tu+1: after
+ * whole-program opt it is scratch on StringConst and extern Func
+ * values (the non-extern Func tu+1 stash is consumed by the func
+ * filter, and emit never reads valData). */
+
+struct MuvTuUses
+{
+    IrStringConst** strs; u32 nstrs; u32 capStrs;
+    IrFunc** exts; u32 nexts; u32 capExts;
+    IrType** styps; u32 nstyps; u32 capStyps;
+}
+
+void muvTuPushStr(MuvTuUses* u, IrStringConst* v)
+{
+    if (u->nstrs >= u->capStrs)
+    {
+        u32 nc = u->capStrs ? u->capStrs * 2 : 64;
+        IrStringConst** na = alloc<IrStringConst*>((usize)nc);
+        if (na == null) return;
+        if (u->strs != null) { copy<IrStringConst*>(na, u->strs, (usize)u->nstrs); dealloc<IrStringConst*>(u->strs); }
+        u->strs = na; u->capStrs = nc;
+    }
+    u->strs[u->nstrs++] = v;
+}
+
+void muvTuPushExt(MuvTuUses* u, IrFunc* v)
+{
+    if (u->nexts >= u->capExts)
+    {
+        u32 nc = u->capExts ? u->capExts * 2 : 64;
+        IrFunc** na = alloc<IrFunc*>((usize)nc);
+        if (na == null) return;
+        if (u->exts != null) { copy<IrFunc*>(na, u->exts, (usize)u->nexts); dealloc<IrFunc*>(u->exts); }
+        u->exts = na; u->capExts = nc;
+    }
+    u->exts[u->nexts++] = v;
+}
+
+void muvTuPushTy(MuvTuUses* u, IrType* t)
+{
+    if (t == null) return;
+    if (t->kind != IrTypeKind::Struct && t->kind != IrTypeKind::Union) return;
+    u32 i = 0;
+    while (i < u->nstyps) { if (u->styps[i] == t) return; i++; }
+    if (u->nstyps >= u->capStyps)
+    {
+        u32 nc = u->capStyps ? u->capStyps * 2 : 16;
+        IrType** na = alloc<IrType*>((usize)nc);
+        if (na == null) return;
+        if (u->styps != null) { copy<IrType*>(na, u->styps, (usize)u->nstyps); dealloc<IrType*>(u->styps); }
+        u->styps = na; u->capStyps = nc;
+    }
+    u->styps[u->nstyps++] = t;
+}
+
+/* one operand tree: StringConst/extern-Func leaves stamp+record;
+ * ConstArray/StructConst recurse (aggregate constants nest); struct
+ * types on any const aggregate are kept for layout lookups */
+void muvTuUseVal(MuvTuUses* u, IrValue* v, u64 stamp)
+{
+    if (v == null) return;
+    if (v->kind == IrValueKind::StringConst)
+    {
+        IrStringConst* sc = (IrStringConst*)v;
+        if (sc->base.valData != stamp)
+        {
+            sc->base.valData = stamp;
+            muvTuPushStr(u, sc);
+        }
+        return;
+    }
+    if (v->kind == IrValueKind::Func)
+    {
+        IrFunc* f = (IrFunc*)v;
+        if (f->isExtern && f->base.valData != stamp)
+        {
+            f->base.valData = stamp;
+            muvTuPushExt(u, f);
+        }
+        return;
+    }
+    if (v->kind == IrValueKind::StructConst)
+    {
+        muvTuPushTy(u, v->type);
+        IrStructConst* sc = (IrStructConst*)v;
+        u32 i = 0;
+        while (i < sc->nelems) { muvTuUseVal(u, sc->elems[i], stamp); i++; }
+        return;
+    }
+    if (v->kind == IrValueKind::ConstArray)
+    {
+        IrArrayConst* ac = (IrArrayConst*)v;
+        u32 i = 0;
+        while (i < ac->nelems) { muvTuUseVal(u, ac->elems[i], stamp); i++; }
+        return;
+    }
+}
+
+/* every value a func's body can reach: instruction operands plus
+ * struct-typed signatures/results (backends resolve field layout
+ * through the module's struct table) */
+void muvTuUseFunc(MuvTuUses* u, IrFunc* f, u64 stamp)
+{
+    if (f == null) return;
+    muvTuPushTy(u, f->retType);
+    u32 i = 0;
+    while (i < f->nparams) { muvTuPushTy(u, f->paramTypes[i]); i++; }
+    i = 0;
+    while (i < f->nblocks)
+    {
+        IrBlock* blk = f->blocks[i];
+        i++;
+        if (blk == null) continue;
+        u32 j = 0;
+        while (j < blk->ninsts)
+        {
+            IrInst* in = blk->insts[j];
+            j++;
+            if (in == null) continue;
+            muvTuPushTy(u, in->base.type);
+            u32 k = 0;
+            while (k < in->nops)
+            {
+                IrValue* op = in->ops[k];
+                k++;
+                if (op != null) muvTuPushTy(u, op->type);
+                muvTuUseVal(u, op, stamp);
+            }
+        }
+    }
+}
+
+void muvTuUsesReset(MuvTuUses* u)
+{
+    u->nstrs = 0;
+    u->nexts = 0;
+    u->nstyps = 0;
+}
+
+void muvTuUsesFree(MuvTuUses* u)
+{
+    if (u->strs != null) dealloc<IrStringConst*>(u->strs);
+    if (u->exts != null) dealloc<IrFunc*>(u->exts);
+    if (u->styps != null) dealloc<IrType*>(u->styps);
+    u->strs = null; u->exts = null; u->styps = null;
+    u->capStrs = 0; u->capExts = 0; u->capStyps = 0;
 }
 
 pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, DiagnosticEngine* diag,
@@ -652,6 +833,8 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
     w.tuCount = 1;
     w.tuFileId = null;
     w.tuShard = null;
+    w.declTu = null;
+    w.declTuLen = 0;
 
     w.ir = irCtxCreate();
     if (w.ir == null) { result.errors = 1; return result; }
@@ -768,6 +951,56 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                         f++;
                     }
                     w.tuCount = k;
+                }
+            }
+            /* stamp decl→TU: walk file->decls in order, accumulating
+             * each file's code-decl weight; every ~400 weights open a
+             * new contiguous shard. Method decls inherit their owner
+             * decl's TU so a type's methods never split across TUs. */
+            if (w.tuCount > 1 && w.declTu == null)
+            {
+                w.declTuLen = w.ctx->nodesLen;
+                w.declTu = alloc<u32>((usize)w.declTuLen);
+                if (w.declTu != null)
+                {
+                    u32 di = 0;
+                    while (di < w.declTuLen) { w.declTu[di] = 0xFFFFFFFFu; di++; }
+                    u32* cumW = alloc<u32>((usize)w.maxFid + 1);
+                    if (cumW != null) zero<u32>(cumW, (usize)w.maxFid + 1);
+                    pfi = 0;
+                    while (pfi < file->declsLen && cumW != null)
+                    {
+                        NodeId pid = file->decls[pfi];
+                        Node* pn = muvNode(&w, pid);
+                        pfi++;
+                        if (pn->kind.tag != NodeKind::Decl) continue;
+                        Decl* pd = &pn->kind.payload.Decl.value;
+                        u32 plf = locFile(pn->loc);
+                        if (plf > w.maxFid) continue;
+                        u32 wt = 0;
+                        if (pd->kind.tag == DeclKind::Func || pd->kind.tag == DeclKind::Constant)
+                            wt = 1;
+                        else if (muvIsOwnerDecl(pd))
+                        {
+                            u32 ml = muvOwnerMethodCount(pd);
+                            wt = ml > 0 ? ml : 1;
+                        }
+                        if (wt == 0) continue;
+                        u32 tu = w.fileTuBase[plf] + (cumW[plf] / 400);
+                        if (pid.index < w.declTuLen) w.declTu[pid.index] = tu;
+                        NodeId* mns = null;
+                        u32 mnl = 0;
+                        muvDeclMethodNodes(pd, &mns, &mnl);
+                        u32 mj = 0;
+                        while (mj < mnl)
+                        {
+                            if (mns[mj].index < w.declTuLen)
+                                w.declTu[mns[mj].index] = tu;
+                            mj++;
+                        }
+                        cumW[plf] = cumW[plf] + wt;
+                    }
+                    if (cumW != null) dealloc<u32>(cumW);
                 }
             }
         }
@@ -985,7 +1218,7 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                             }
                             else
                             {
-                                w.curTu = muvInstTu(&w, isym);
+                                w.curTu = muvInstTu(&w, inst, isym);
                                 {
                                     Node* in0 = muvNode(&w, inst->declaration);
                                     w.curFileId = locFile(in0->loc);
@@ -1032,7 +1265,7 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                 {
                     Str iown = muvTypeInstanceName(&w, inst->name, inst->arguments,
                                                   inst->argumentsLen);
-                    w.curTu = muvInstTu(&w, muvStr(&w, iown));
+                    w.curTu = muvInstTu(&w, inst, muvStr(&w, iown));
                     IrType* selfPt = w.ir->tyPtr(w.instTys[ii]);
                     Node* pn = muvNode(&w, inst->declaration);
                     w.curFileId = locFile(pn->loc);
@@ -1201,33 +1434,76 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
             result.tusLen = w.tuCount;
             result.tus = alloc<MuvmTu>((usize)w.tuCount);
             if (result.tus == null) w.errors++;
+            MuvTuUses tu;
+            tu.strs = null; tu.nstrs = 0; tu.capStrs = 0;
+            tu.exts = null; tu.nexts = 0; tu.capExts = 0;
+            tu.styps = null; tu.nstyps = 0; tu.capStyps = 0;
             u32 k = 0;
             while (k < w.tuCount && w.errors == 0 && result.tus != null)
             {
+                u64 stamp = (u64)k + 1;
+                /* collect what THIS TU references: walk its funcs'
+                 * operands and its globals' initializers once — the
+                 * per-TU module then carries only those strings,
+                 * externs and struct layouts (each string is emitted
+                 * in exactly the TUs that use it; .L-local labels make
+                 * cross-TU duplicates link-safe) */
+                muvTuUsesReset(&tu);
+                u32 ci = 0;
+                while (ci < w.module->nfuncs)
+                {
+                    IrFunc* f = w.module->funcs[ci];
+                    ci++;
+                    if (f != null && !f->isExtern && f->base.valData == stamp)
+                        muvTuUseFunc(&tu, f, stamp);
+                }
+                u32 gi = 0;
+                while (gi < w.module->nglobals)
+                {
+                    IrGlobal* g = w.module->globals[gi];
+                    bool home = gi < w.globTusLen && w.globTus != null &&
+                                w.globTus[gi] == k;
+                    gi++;
+                    if (g != null && !g->isExtern && g->initVal != null && home)
+                        muvTuUseVal(&tu, g->initVal, stamp);
+                }
                 IrModule* mk = w.ir->createModule("tu");
                 if (mk == null) { w.errors++; break; }
                 mk->attrGroups = w.module->attrGroups;
                 mk->nAttrGroups = w.module->nAttrGroups;
                 mk->capAttrGroups = w.module->capAttrGroups;
+                /* struct layouts: only the IrStructType entries whose
+                 * irType this TU actually uses */
+                u32 si = 0;
+                while (si < w.module->nstructs)
+                {
+                    IrStructType* st = w.module->structs[si];
+                    si++;
+                    if (st == null) continue;
+                    u32 ti = 0;
+                    while (ti < tu.nstyps)
+                    {
+                        if (tu.styps[ti] == st->irType)
+                        {
+                            mk->addStruct(st);
+                            break;
+                        }
+                        ti++;
+                    }
+                }
                 u32 mi = 0;
-                while (mi < w.module->nstructs)
+                while (mi < tu.nstrs)
                 {
-                    mk->addStruct(w.module->structs[mi]);
+                    mk->addConstString(tu.strs[mi]);
                     mi++;
                 }
+                /* referenced externs first: addFunc re-collects the
+                 * extern list, so keeping this pass small bounds that
+                 * rescan */
                 mi = 0;
-                while (mi < w.module->nconstStrings)
+                while (mi < tu.nexts)
                 {
-                    mk->addConstString(w.module->constStrings[mi]);
-                    mi++;
-                }
-                /* externs first: addFunc re-collects the extern list,
-                 * so keeping this pass small bounds that rescan */
-                mi = 0;
-                while (mi < w.module->nfuncs)
-                {
-                    IrFunc* f = w.module->funcs[mi];
-                    if (f != null && f->isExtern) mk->addFunc(f);
+                    mk->addFunc(tu.exts[mi]);
                     mi++;
                 }
                 /* funcs carry their home TU in base.valData (stashed
@@ -1237,7 +1513,7 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                 {
                     IrFunc* f = w.module->funcs[mi];
                     if (f != null && !f->isExtern &&
-                        f->base.valData == (u64)(k + 1))
+                        f->base.valData == stamp)
                         mk->addFunc(f);
                     mi++;
                 }
@@ -1285,6 +1561,7 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                 }
                 k++;
             }
+            muvTuUsesFree(&tu);
         }
         else
         {
@@ -1320,6 +1597,7 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
     if (w.fileTuBase != null) dealloc<u32>(w.fileTuBase);
     if (w.tuFileId != null) dealloc<u32>(w.tuFileId);
     if (w.tuShard != null) dealloc<u32>(w.tuShard);
+    if (w.declTu != null) dealloc<u32>(w.declTu);
     irCtxDestroy(w.ir);
     return result;
 }

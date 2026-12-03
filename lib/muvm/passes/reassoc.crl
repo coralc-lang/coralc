@@ -103,11 +103,13 @@ struct ReassocVisited
     u32* touched;
     u32 ntouch;
     u32 cap;
+    u32 count;
 
     void init(u32 cap_)
     {
         self.cap = cap_;
         self.ntouch = 0;
+        self.count = 0;
         self.slots = alloc<usize>((usize)cap_);
         self.touched = alloc<u32>((usize)cap_);
         u32 i = 0;
@@ -125,17 +127,47 @@ struct ReassocVisited
         for (u32 t = 0; t < self.ntouch; t++)
             self.slots[self.touched[t]] = 0;
         self.ntouch = 0;
+        self.count = 0;
+    }
+
+    void grow()
+    {
+        u32 nc = self.cap * 2;
+        usize* ns = alloc<usize>((usize)nc);
+        u32* nt = alloc<u32>((usize)nc);
+        u32 i = 0;
+        while (i < nc) { ns[i] = 0; nt[i] = 0; i++; }
+        u32 nmask = nc - 1;
+        for (u32 t = 0; t < self.ntouch; t++)
+        {
+            usize p = self.slots[self.touched[t]];
+            usize h = reassocHashPtr(p) & (usize)nmask;
+            while (ns[h] != 0) h = (h + 1) & (usize)nmask;
+            ns[h] = p;
+            nt[t] = (u32)h;   // remap touched to the new slot indices
+        }
+        dealloc<usize>(self.slots);
+        dealloc<u32>(self.touched);
+        self.slots = ns;
+        self.touched = nt;
+        self.cap = nc;
     }
 
     // returns true if newly inserted, false if already present
     bool insert(usize p)
     {
+        // consumed accumulates every tree inst across ALL rewrites in
+        // the run — including insts the rewrites themselves create —
+        // so it can far exceed the candidate count it was sized for.
+        // Grow at load 1/2 or the probe below spins on a full table.
+        if ((self.count + 1) * 2 > self.cap) self.grow();
         usize i = reassocHashPtr(p) & (usize)(self.cap - 1);
         while (self.slots[i] != 0 && self.slots[i] != p)
             i = (i + 1) & (usize)(self.cap - 1);
         if (self.slots[i] == p) return false;
         self.slots[i] = p;
         self.touched[self.ntouch++] = (u32)i;
+        self.count++;
         return true;
     }
 
@@ -155,6 +187,7 @@ pub struct ReassocPass
 {
     IrContext* ctx;
     u64 rewrites;
+    IrFunc* curFunc;
     // add/sub insts already consumed by a successful rewrite — they may
     // be dead now but their IrValues are still referenced as leaves by
     // the rebuilt tree, so they must never be rewritten (and killed)
@@ -162,8 +195,8 @@ pub struct ReassocPass
 
     ReassocPass new(IrContext* ctx)
     {
-        return ReassocPass { .ctx = ctx, .rewrites = 0,
-                             .consumed = ReassocVisited { null, null, 0, 0 } };
+        return ReassocPass { .ctx = ctx, .rewrites = 0, .curFunc = null,
+                             .consumed = ReassocVisited { null, null, 0, 0, 0 } };
     }
 
     bool isReassocOp(IrInst* inst)
@@ -344,6 +377,92 @@ pub struct ReassocPass
         return cost;
     }
 
+    // number of collected tree insts that will actually be removed by
+    // the rewrite: root plus every visited inst whose users all die.
+    // An inst survives when it has a user outside the collected tree
+    // (shared subtree, phi/other-block use) or when the rebuild
+    // references it as an opaque leaf — directly or transitively
+    // through another survivor. Counting survivors as savings makes
+    // the pass oscillate: each fixpoint round "saves" insts it never
+    // removes, so newCost < nTree keeps firing on the same live tree.
+    //
+    // Linear: survivors are exactly the visited insts that can reach
+    // an external user through the operand DAG. Seed the survivor set
+    // with boundary insts + opaque-leaf refs, then walk operand edges
+    // once — an operand of a survivor is itself a survivor.
+    u32 countDying(IrInst* root, ReassocLeafMap* lm,
+                   ReassocVisited* vis, u64 mask)
+    {
+        u32 n = 0;
+        for (u32 t = 0; t < vis->ntouch; t++)
+            if (vis->slots[vis->touched[t]] != 0) n++;
+        if (n == 0) return 1;   // only root dies
+
+        // survivor set + worklist, both bounded by n
+        u32 scap = 64;
+        while (scap < n * 2) scap *= 2;
+        ReassocVisited surv;
+        surv.init(scap);
+        IrInst** stack = alloc<IrInst*>((usize)n);
+        u32 nstack = 0;
+
+        // seed 1: visited insts the rebuild references as opaque
+        // leaves (shared subtree collected more than once)
+        for (u32 t = 0; t < lm->ntouch; t++)
+        {
+            u32 li = lm->touched[t];
+            IrValue* key = lm->keys[li];
+            if (key == null) continue;
+            if ((lm->coeffs[li] & mask) == 0) continue;
+            if (key->kind != IrValueKind::Inst) continue;
+            IrInst* ki = (IrInst*)key;
+            if (ki != root && vis->contains((usize)ki) &&
+                surv.insert((usize)ki))
+                stack[nstack++] = ki;
+        }
+
+        // seed 2: boundary insts — any user outside the collected set
+        for (u32 t = 0; t < vis->ntouch; t++)
+        {
+            usize p = vis->slots[vis->touched[t]];
+            if (p == 0) continue;
+            IrInst* d = (IrInst*)p;
+            if (d == root) continue;   // root dies unconditionally
+            IrValue* dv = &d->base;
+            for (u32 ui = 0; ui < dv->nusers; ui++)
+            {
+                IrInst* u = dv->users[ui];
+                if (u == root) continue;   // root is being killed
+                if (!vis->contains((usize)u))
+                {
+                    if (surv.insert(p)) stack[nstack++] = d;
+                    break;
+                }
+            }
+        }
+
+        // propagate: every in-tree operand of a survivor survives
+        while (nstack > 0)
+        {
+            IrInst* u = stack[--nstack];
+            for (u32 oi = 0; oi < u->nops; oi++)
+            {
+                IrValue* op = u->ops[oi];
+                if (op == null || op->kind != IrValueKind::Inst) continue;
+                usize opi = (usize)op;
+                if (opi == (usize)root) continue;
+                if (vis->contains(opi) && surv.insert(opi))
+                    stack[nstack++] = (IrInst*)op;
+            }
+        }
+
+        // dying = all visited insts minus survivors (root always dies)
+        u32 removable = n - surv.count;
+        surv.deinit();
+        dealloc<IrInst*>(stack);
+        return removable;
+    }
+
     // try to rewrite the linearized tree rooted at `root`. Returns
     // true when the root was replaced.
     bool tryRewrite(IrInst* root, ReassocLeafMap* lm, ReassocVisited* vis)
@@ -391,10 +510,12 @@ pub struct ReassocPass
 
         bool hasConst = (constAcc & mask) != 0 || nTerms == 0;
         u32 newCost = self.rebuildCost(lm, hasConst, mask);
-        // oldCost = collected add/sub insts; they may have other users
-        // so this can overestimate savings — strict-less keeps it safe
-        // in the common case and adce collects the truly dead ones.
-        if (newCost >= nTree)
+        // Only insts that actually die count as savings — collected
+        // tree insts with outside users survive the rewrite, so nTree
+        // overestimates and the pass would oscillate across fixpoint
+        // rounds. Strict-less on real removals keeps it safe.
+        u32 removable = self.countDying(root, lm, vis, mask);
+        if (newCost >= removable)
         {
             lm->reset();
             vis->reset();
@@ -499,16 +620,19 @@ pub struct ReassocPass
         vis->reset();
 
         if (acc == null) acc = self.ctx->constInt(ty, 0);
+        u32 rootUsers = root->base.nusers;
         root->base.replaceAllUses(acc);
         root->kill();
         self.rewrites++;
-        if (gVerbose) eprintln("reassoc: rewrote add/sub tree ({} insts collected)", nTree);
+        if (gVerbose) eprintln("reassoc: rewrote add/sub tree in {} ({} insts collected, root id={} nusers={} removable={})",
+            self.curFunc != null ? self.curFunc->base.name : "?", nTree, root->base.id, rootUsers, removable);
         return true;
     }
 
     bool run(IrFunc* func)
     {
         if (func == null) return false;
+        self.curFunc = func;
         // collect candidates first — rewriting mutates the inst list
         IrInst** cands = null;
         u32 nc = 0;
@@ -551,6 +675,7 @@ pub struct ReassocPass
         {
             IrInst* inst = cands[i];
             if (inst == null || inst->parent == null) continue;
+            if (inst->base.nusers == 0) continue;   // dead — adce's job
             if (self.consumed.contains((usize)inst)) continue;
             if (self.tryRewrite(inst, &lm, &vis)) changed = true;
         }
