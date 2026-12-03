@@ -65,6 +65,7 @@ struct SafetyPass
     u32 nsites;
     u32 capSites;
     bool* skip;
+    u32 blockCounter;
 
     SafetyPass new(IrContext* ctx, IrModule* module, str trapName)
     {
@@ -75,7 +76,8 @@ struct SafetyPass
             .sites = null,
             .nsites = 0,
             .capSites = 0,
-            .skip = null
+            .skip = null,
+            .blockCounter = 0
         };
     }
 
@@ -325,6 +327,93 @@ struct SafetyPass
         return self.splice(s, inst, ops, 3, before);
     }
 
+    // Fresh block registered on the func; names only need to be distinct
+    // for dumps — createBlock does not dedupe.
+    IrBlock* newBlock(IrFunc* f)
+    {
+        u8[24] buf;
+        usize n = 0;
+        const u8[2] prefix = { 115, 116 }; // "st"
+        buf[n++] = prefix[0];
+        buf[n++] = prefix[1];
+        u32 id = self.blockCounter++;
+        u8[10] digits;
+        u32 nd = 0;
+        if (id == 0) digits[nd++] = 48;
+        else
+        {
+            u32 v = id;
+            while (v > 0) { digits[nd++] = (u8)(48 + (v % 10)); v /= 10; }
+        }
+        while (nd > 0) { nd--; buf[n++] = digits[nd]; }
+        str name = str::fromParts((const u8*)buf, n);
+        IrBlock* bb = self.ctx->createBlock(name);
+        f->addBlock(bb);
+        return bb;
+    }
+
+    // In successor `s`, every phi incoming that names `old` as predecessor
+    // must name `new` instead (the edge old->s became new->s).
+    void retargetPhiPred(IrBlock* s, IrBlock* old, IrBlock* nw)
+    {
+        if (s == null) return;
+        for (u32 i = 0; i < s->ninsts; i++)
+        {
+            IrInst* phi = s->insts[i];
+            if (phi == null || phi->opcode != IrOpcode::Phi) continue;
+            u32 j = 1;
+            while (j < phi->nops)
+            {
+                if (phi->ops[j] == &old->base)
+                {
+                    phi->ops[j] = &nw->base;
+                    (&old->base)->removeUser(phi);
+                    (&nw->base)->addUser(phi);
+                }
+                j += 2;
+            }
+        }
+    }
+
+    // Split `bb` at instruction index `pos`: insts[pos..end) move into a
+    // fresh tail block T which inherits bb's terminator and outgoing
+    // edges; bb is left with insts[0..pos) and NO terminator (caller
+    // appends one). Phi incomings in old successors are retargeted
+    // bb -> T. Returns T.
+    IrBlock* splitAt(IrFunc* f, IrBlock* bb, u32 pos)
+    {
+        IrBlock* t = self.newBlock(f);
+        while (bb->ninsts > pos)
+        {
+            IrInst* in = bb->insts[pos];
+            if (in == null) { bb->ninsts = pos; break; }
+            in->detach();
+            t->addInst(in);
+        }
+        // snapshot successors before rewiring — removeSucc mutates
+        u32 nold = bb->nsuccs;
+        IrBlock** olds = alloc<IrBlock*>((usize)(nold > 0 ? nold : 1));
+        copy<IrBlock*>(olds, bb->succs, (usize)nold);
+        for (u32 i = 0; i < nold; i++)
+        {
+            IrBlock* s = olds[i];
+            bb->removeSucc(s);
+            s->removePred(bb);
+            t->addSucc(s);
+            self.retargetPhiPred(s, bb, t);
+        }
+        dealloc<IrBlock*>(olds);
+        return t;
+    }
+
+    // Index of `at` in `bb`'s inst list; ninsts when absent.
+    u32 instIndex(IrBlock* bb, IrInst* at)
+    {
+        for (u32 i = 0; i < bb->ninsts; i++)
+            if (bb->insts[i] == at) return i;
+        return bb->ninsts;
+    }
+
     void apply(IrFunc* func)
     {
         IrFunc* trap = self.ensureTrap();
@@ -388,6 +477,30 @@ struct SafetyPass
                 bVal = zero;
                 insertAt = after;
             }
+            // Guard condition (i1, true = safe to proceed):
+            //   null/divzero: a != 0 ; bounds: a <u b ; overflow: oflag == 0
+            // Operands must share a type — zero/len consts are rebuilt at
+            // aVal's width (same convention as the frontend's null checks).
+            IrType* gty = aVal != null && aVal->type != null ? aVal->type : foo;
+            IrICmpPred gpred;
+            IrValue* g1;
+            if (s->kind == TRAP_BOUNDS)
+            {
+                gpred = IrICmpPred::Ult;
+                g1 = bVal != null && bVal->kind == IrValueKind::ConstInt
+                    ? self.ctx->constInt(gty, bVal->valData) : bVal;
+            }
+            else if (s->kind == TRAP_OVERFLOW) { gpred = IrICmpPred::Eq; g1 = self.ctx->constInt(gty, 0); }
+            else { gpred = IrICmpPred::Ne; g1 = self.ctx->constInt(gty, 0); }
+
+            IrValue*[2] gops;
+            gops[0] = aVal;
+            gops[1] = g1;
+            IrInst* gcmp = self.ctx->createInst(IrOpcode::ICmp, self.ctx->tyInt(1), gops, 2, (u64)gpred, 0);
+            if (gops[0] != null) gops[0]->addUser(gcmp);
+            if (gops[1] != null) gops[1]->addUser(gcmp);
+            gcmp->setDebugLoc(s->file, s->line, 0);
+
             IrValue*[7] args;
             args[0] = trapVal;
             args[1] = self.ctx->constInt(foo, s->kind);
@@ -399,9 +512,38 @@ struct SafetyPass
             IrInst* call = self.ctx->createInst(IrOpcode::Call, voidTy, args, 7, 0, 0);
             for (u32 k = 0; k < 7; k++)
                 if (args[k] != null) args[k]->addUser(call);
-            if (insertAt != null) s->bb->insertBefore(call, insertAt);
-            else s->bb->addInst(call);
             call->setDebugLoc(s->file, s->line, 0);
+
+            // Split the block before insertAt: the head keeps the guard
+            // cmp + condbr, the tail (insertAt..old terminator) becomes
+            // the safe continuation, and a fresh trap block holds the
+            // call + unreachable. The check is now genuinely conditional —
+            // an unconditional trap call here would fire on every run.
+            IrInst* at = insertAt;
+            if (at == null) at = s->bb->terminator();
+            if (at == null) { call->kill(); gcmp->kill(); continue; }
+            IrBlock* hb = at->parent;
+            if (hb == null) { call->kill(); gcmp->kill(); continue; }
+            IrBlock* cont = self.splitAt(func, hb, self.instIndex(hb, at));
+
+            IrBlock* tb = self.newBlock(func);
+            tb->addInst(call);
+            IrInst* un = self.ctx->createInst(IrOpcode::Unreachable, voidTy, null, 0, 0, 0);
+            tb->addInst(un);
+
+            hb->addInst(gcmp);
+            IrValue*[3] cops;
+            cops[0] = &gcmp->base;
+            cops[1] = &cont->base;
+            cops[2] = &tb->base;
+            IrInst* cb = self.ctx->createInst(IrOpcode::CondBr, voidTy, cops, 3, 0, 0);
+            (&gcmp->base)->addUser(cb);
+            (&cont->base)->addUser(cb);
+            (&tb->base)->addUser(cb);
+            cb->setDebugLoc(s->file, s->line, 0);
+            hb->addInst(cb);
+            hb->addSucc(cont);
+            hb->addSucc(tb);
         }
     }
 
