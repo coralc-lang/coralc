@@ -6,6 +6,7 @@ import muvm::irtypes {
 };
 import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr, INST_FLAG_TAIL, INST_FLAG_MUSTTAIL };
 import muvm::regalloc::graph { graphAssignNodes };
+import muvm::abi { AbiKind, AbiTypeClasses, AbiEightClass, muvmAbiForFunc, muvmAbiClassifyType, muvmAbiRetSret };
 import std::string { String };
 import std::mman { alloc, dealloc, copy };
 import std::vec { Vec };
@@ -16,7 +17,7 @@ use muvm::target::primary::x86_64::_linux::regs;
 use muvm::target::primary::x86_64::_linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, argStackFootprint, sseArgMoveBytes, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::_linux::prologue;
 
-use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, allocaOffOf, argRegPhys, asmSymName, emitXmmReg, framelessAlignSub, intSfx, isVRegOperand, loadToReg, loadToXmm, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
+use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, allocaOffOf, argRegPhys, asmSymName, emitRepMovs, emitXmmReg, framelessAlignSub, intSfx, isVRegOperand, loadToReg, loadToXmm, regName, spillOff, storeToVReg, useRbpFrame, vmapFind };
 use muvm::target::primary::x86_64::_linux::simd { simdLoadVec, simdLoadVecW, emitVecMovMemPub, emitVecRegPub, simdMoveRegRegPub };
 
 pub i32 callArgSrcPhys(EmitCtx* c, IrValue* av)
@@ -327,6 +328,829 @@ pub void emitCallResult(EmitCtx* c, IrInst* inst)
     storeToVReg(c, dvid, regs::RAX, w);
 }
 
+/* ================= SysV per-eightbyte ABI =================
+ * docs/abi.md: aggregate-typed values are still addresses — the
+ * caller dereferences [addr + 8*k] per eightbyte class. INTEGER
+ * eightbytes consume the GP stream (rdi..r9 -> stack), SSE/SSEUP
+ * the xmm stream (xmm0-7 -> stack) independently; SSEUP fills the
+ * high half of the previous xmm slot. wholeMemory aggregates are
+ * copied to the stack by value. Returns mirror this: wholeMemory
+ * -> sret in rdi, INTEGER -> rax(:rdx), SSE -> xmm0(:xmm1). */
+
+/* the ABI a call's signature is classified under: direct IrFunc
+ * callees use their own !abi/extern rule; indirect calls stay on
+ * the internal Pointer convention (no callee signature known). */
+pub AbiKind sysvCallAbi(IrValue* fv)
+{
+    if (fv == null || fv->kind != IrValueKind::Func) return AbiKind::Pointer;
+    return muvmAbiForFunc((IrFunc*)fv);
+}
+
+/* one outgoing SysV move. dk: 0=gpr arg reg, 1=xmm arg reg, 2=stack.
+ * sk: 0=vreg gpr src, 1=vreg xmm src, 2=mem via stashed addr
+ * (sBase = rsp off of addr slot, sOff = byte off into object),
+ * 3=rsp mem (sBase = rsp off of staged bytes, sOff = byte off),
+ * 4=rbp mem (sBase = rbp off, sOff = byte off — spill slots).
+ * arg = source argument index (for stash lookup). */
+struct SysvMv
+{
+    u8 dk; u8 di; u32 doff;
+    u8 sk; IrValue* sv; i32 sBase; u32 sOff; u8 sW; u32 arg;
+}
+
+/* does this type's SysV value arrive as an address (aggregate) or
+ * as content bytes (scalar/vector)? Only Struct/Array/Union are
+ * addresses in this IR. */
+bool sysvIsAddress(IrType* t)
+{
+    return t != null &&
+        (t->kind == IrTypeKind::Struct ||
+         t->kind == IrTypeKind::Array ||
+         t->kind == IrTypeKind::Union);
+}
+
+/* int-suffix char for a move width (8->q, 4->l) — SysV eightbyte
+ * gpr moves are always 8B so only xmm widths vary; kept for clarity */
+/* emit one SysV reg-dest move (dk 0/1). Mem sources read through
+ * r11 — never allocatable, never an arg reg, never the r10 cycle
+ * scratch, so it is always free at move time. */
+pub void emitSysvRegMove(EmitCtx* c, SysvMv* m)
+{
+    if (m->sk <= 1)
+    {
+        if (m->dk == 0) loadToReg(c, m->sv, argRegPhys(m->di), 64);
+        else loadXmmArg(c, m->sv, m->di);
+        return;
+    }
+    if (m->dk == 0)
+    {
+        if (m->sk == 2)
+        {
+            c->emit("\tmovq "); c->emitI64((i64)m->sBase); c->emit("(%rsp), %r11\n");
+            c->emit("\tmovq "); c->emitI64((i64)m->sOff); c->emit("(%r11), ");
+            c->emit(regName(argRegPhys(m->di))); c->emitLine("");
+        }
+        else if (m->sk == 3)
+        {
+            c->emit("\tmovq "); c->emitI64((i64)m->sBase + (i64)m->sOff);
+            c->emit("(%rsp), "); c->emit(regName(argRegPhys(m->di))); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tmovq "); c->emitI64((i64)m->sBase + (i64)m->sOff);
+            c->emit("(%rbp), "); c->emit(regName(argRegPhys(m->di))); c->emitLine("");
+        }
+        return;
+    }
+    /* xmm dst: sW is the slot width in bytes (8 or 16) */
+    if (m->sk == 2)
+    {
+        c->emit("\tmovq "); c->emitI64((i64)m->sBase); c->emit("(%rsp), %r11\n");
+        c->emit(m->sW <= 8 ? "\tmovsd " : "\tmovups ");
+        c->emitI64((i64)m->sOff); c->emit("(%r11), ");
+    }
+    else if (m->sk == 3)
+    {
+        c->emit(m->sW <= 8 ? "\tmovsd " : "\tmovups ");
+        c->emitI64((i64)m->sBase + (i64)m->sOff); c->emit("(%rsp), ");
+    }
+    else
+    {
+        c->emit(m->sW <= 8 ? "\tmovsd " : "\tmovups ");
+        c->emitI64((i64)m->sBase + (i64)m->sOff); c->emit("(%rbp), ");
+    }
+    emitXmmReg(c, m->di);
+    c->emitLine("");
+}
+
+/* emit one SysV stack-dest move (dk==2): eightbyte store at
+ * doff(%rsp). sk0/sk1 reuse the scalar helpers; mem sources stage
+ * through r10 (free — stack moves run before the reg parallel
+ * copy touches it). */
+pub void emitSysvStackMove(EmitCtx* c, SysvMv* m)
+{
+    if (m->sk == 0) { emitIntStackArg(c, m->sv, m->doff); return; }
+    if (m->sk == 1)
+    {
+        IrType* vt = m->sv != null ? m->sv->type : null;
+        if (vt != null && vt->kind == IrTypeKind::Vector)
+        {
+            /* an xmm-class stack eightbyte is exactly 8B: stage the
+             * vector in xmm15 and store the matching half — low for
+             * sOff==0, high (movhpd) for the SSEUP eightbyte */
+            loadXmmArg(c, m->sv, regs::XMM15);
+            c->emit(m->sOff == 0 ? "\tmovsd " : "\tmovhpd ");
+            emitXmmReg(c, regs::XMM15); c->emit(", ");
+            c->emitI64((i64)m->doff); c->emit("(%rsp)\n");
+            return;
+        }
+        emitSseStackArg(c, m->sv, m->doff);
+        return;
+    }
+    if (m->sk == 2)
+    {
+        c->emit("\tmovq "); c->emitI64((i64)m->sBase); c->emit("(%rsp), %r11\n");
+        c->emit("\tmovq "); c->emitI64((i64)m->sOff); c->emit("(%r11), %r10\n");
+    }
+    else if (m->sk == 3)
+    {
+        c->emitI64((i64)m->sBase + (i64)m->sOff); c->emit("(%rsp), %r10\n");
+    }
+    else
+    {
+        c->emitI64((i64)m->sBase + (i64)m->sOff); c->emit("(%rbp), %r10\n");
+    }
+    c->emit("\tmovq %r10, "); c->emitI64((i64)m->doff); c->emit("(%rsp)\n");
+}
+
+/* source phys token for the parallel copy: vreg sources behave
+ * like callArgSrcTok; mem sources are unclobberable (-1) — the
+ * stashed address / spill slot / staged bytes can't be overwritten
+ * by arg-reg writes. */
+i32 sysvSrcTok(EmitCtx* c, SysvMv* m)
+{
+    if (m->sk > 1) return -1;
+    return callArgSrcTok(c, m->sv);
+}
+
+/* copy `bytes` from a SysV memory source to a stack slot, for
+ * wholeMemory args. srcKind: 0 = object address in stashed slot
+ * (rsp+sBase), 1 = staged bytes at rsp+sBase, 2 = spill bytes at
+ * rbp+sBase. Uses rdi/rsi/rcx — caller must have saved them. */
+void emitSysvMemCpy(EmitCtx* c, u8 srcKind, i32 sBase, u32 doff, u64 bytes)
+{
+    c->emit("\tleaq "); c->emitI64((i64)doff); c->emit("(%rsp), %rdi\n");
+    if (srcKind == 0)
+    {
+        c->emit("\tmovq "); c->emitI64((i64)sBase); c->emit("(%rsp), %rsi\n");
+    }
+    else if (srcKind == 1)
+    {
+        c->emit("\tleaq "); c->emitI64((i64)sBase); c->emit("(%rsp), %rsi\n");
+    }
+    else
+    {
+        c->emit("\tleaq "); c->emitI64((i64)sBase); c->emit("(%rbp), %rsi\n");
+    }
+    emitRepMovs(c, bytes);
+}
+
+/* the SysV call path — reached only for direct callees whose abi
+ * classifies as SysV_X86_64 (extern SysV or !abi sysv). */
+pub void iselCallSysV(EmitCtx* c, IrInst* inst, IrValue* fv, str fname)
+{
+    u32 nargs = inst->nops > 1 ? inst->nops - 1 : 0;
+    AbiKind abi = sysvCallAbi(fv);
+
+    IrType* rt = inst->base.type;
+    bool callSret = rt != null && rt->kind != IrTypeKind::Void &&
+        muvmAbiRetSret(c->ictx, rt, abi);
+
+    /* pass 1: classify + build moves. Per-arg stash bookkeeping:
+     * addrIdx = index into addr-slot array (~0u none), stageKind
+     * 0=none 1=rsp-staged 2=rbp-spill, stageIdx/Off byte offsets. */
+    u32 cap = nargs * 9 + 8;
+    SysvMv* mv = alloc<SysvMv>((usize)cap);
+    u32 nm = 0;
+    u32* aAddr = alloc<u32>((usize)nargs);
+    u32* aStage = alloc<u32>((usize)nargs);   /* byte offset or ~0u */
+    i32* aRbp = alloc<i32>((usize)nargs);     /* spill off or 0 */
+    u8* aMem = alloc<u8>((usize)nargs);       /* 0 none,1 addr-obj,2 staged,3 spill */
+    u32* aMemSz = alloc<u32>((usize)nargs);
+    u32* aMemStk = alloc<u32>((usize)nargs);
+    for (u32 i = 0; i < nargs; i++)
+    {
+        aAddr[i] = 0xFFFFFFFFu; aStage[i] = 0xFFFFFFFFu;
+        aRbp[i] = 0; aMem[i] = 0; aMemSz[i] = 0; aMemStk[i] = 0;
+    }
+    u32 nAddr = 0;
+    u32 stageBytes = 0;
+    bool needSave = false;
+
+    u32 nextI = callSret ? 1 : 0;
+    u32 nXmm = 0; u32 stkBytes = 0; u32 alUsed = 0;
+    IrFunc* cf = fv->kind == IrValueKind::Func ? (IrFunc*)fv : null;
+    for (u32 i = 0; i < nargs; i++)
+    {
+        IrValue* av = inst->ops[i + 1];
+        /* the callee's declared param type is the ABI contract —
+         * an aggregate-typed arg (e.g. a string literal's array
+         * type) decays to the param's pointer/scalar view; varargs
+         * have no declared type so they classify by their own. */
+        IrType* ty = null;
+        if (cf != null && cf->paramTypes != null && i < cf->nparams)
+            ty = cf->paramTypes[i];
+        if (ty == null && av != null) ty = av->type;
+        /* C array-to-pointer decay applies at the top-level argument
+         * position: `ptr @name` where @name is `i8[N]` passes the
+         * address as one INTEGER eightbyte, not the array's bytes.
+         * (Arrays inside aggregates do NOT decay — the classifier
+         * only sees the decayed top-level type here.) */
+        if (ty != null && ty->kind == IrTypeKind::Array) ty = null;
+        AbiTypeClasses cl;
+        bool okc = ty != null &&
+            muvmAbiClassifyType(c->ictx, ty, abi, &cl);
+        if (!okc || cl.nEight == 0)
+        {
+            /* scalar/unknown: one move, class by kind */
+            SysvMv* m = &mv[nm++];
+            bool xmm = ty != null &&
+                (ty->kind == IrTypeKind::Float ||
+                 (ty->kind == IrTypeKind::Vector && typeSizeBytes(ty) <= 16) ||
+                 typeIsSse(ty));
+            if (xmm)
+            {
+                if (nXmm < 8) { m->dk = 1; m->di = (u8)nXmm; nXmm++; alUsed++; }
+                else { m->dk = 2; m->di = 0; m->doff = stkBytes; stkBytes += 8; }
+                m->sk = 1; m->sv = av; m->sW = 8;
+            }
+            else
+            {
+                if (nextI < 6) { m->dk = 0; m->di = (u8)nextI; nextI++; }
+                else { m->dk = 2; m->di = 0; m->doff = stkBytes; stkBytes += 8; }
+                m->sk = 0; m->sv = av; m->sW = 8;
+            }
+            m->sBase = 0; m->sOff = 0; m->arg = i;
+            if (cl.eight != null)
+            {
+                /* dealloc not reachable via header — eight is
+                 * alloc'd; free through mman below */
+            }
+            continue;
+        }
+
+        u32 sz = typeSizeBytes(ty);
+        bool addr = sysvIsAddress(ty);
+        if (cl.wholeMemory)
+        {
+            u32 fp = (sz + 15) / 16 * 16;
+            aMemSz[i] = sz; aMemStk[i] = stkBytes; stkBytes += fp;
+            needSave = true;
+            if (addr) { aAddr[i] = nAddr++; aMem[i] = 1; }
+            else if (ty->kind == IrTypeKind::Vector)
+            {
+                /* stage vector bytes: spill slot if resident there,
+                 * else carve an rsp area filled in the stash phase */
+                i32 vr = -1;
+                if (isVRegOperand(av))
+                {
+                    i32 vid = vmapFind(&c->vmap, av);
+                    if (vid >= 0) vr = vid;
+                }
+                if (vr >= 0 && c->vregs[(usize)vr].klass == 1 &&
+                    c->vregs[(usize)vr].phys < 0 &&
+                    c->vregs[(usize)vr].slot >= 0)
+                { aRbp[i] = spillOff(c, c->vregs[(usize)vr].slot); aMem[i] = 3; }
+                else
+                { aStage[i] = stageBytes; stageBytes += (sz + 15) / 16 * 16; aMem[i] = 2; }
+            }
+            else { aMem[i] = 1; aAddr[i] = nAddr++; }
+            if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+            continue;
+        }
+
+        if (!addr && ty->kind != IrTypeKind::Vector && cl.nEight > 1)
+        {
+            /* i128-class scalars have no split representation —
+             * single gpr move, same limitation as the Pointer path */
+            if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+            SysvMv* m = &mv[nm++];
+            if (nextI < 6) { m->dk = 0; m->di = (u8)nextI; nextI++; }
+            else { m->dk = 2; m->di = 0; m->doff = stkBytes; stkBytes += 8; }
+            m->sk = 0; m->sv = av; m->sBase = 0; m->sOff = 0; m->sW = 8; m->arg = i;
+            continue;
+        }
+
+        /* register-resident classification: reserve stash slot */
+        bool vecWide = ty->kind == IrTypeKind::Vector && sz > 16;
+        if (addr) aAddr[i] = nAddr++;
+        else if (vecWide)
+        {
+            i32 vr = -1;
+            if (isVRegOperand(av))
+            {
+                i32 vid = vmapFind(&c->vmap, av);
+                if (vid >= 0) vr = vid;
+            }
+            if (vr >= 0 && c->vregs[(usize)vr].klass == 1 &&
+                c->vregs[(usize)vr].phys < 0 &&
+                c->vregs[(usize)vr].slot >= 0)
+            { aRbp[i] = spillOff(c, c->vregs[(usize)vr].slot); }
+            else
+            { aStage[i] = stageBytes; stageBytes += (sz + 15) / 16 * 16; }
+        }
+
+        u32 lastXm = 0xFFFFFFFFu;
+        for (u32 e = 0; e < cl.nEight; e++)
+        {
+            AbiEightClass ec = cl.eight[e];
+            bool isInt = ec == AbiEightClass::Integer ||
+                         ec == AbiEightClass::NoClass ||
+                         ec == AbiEightClass::Memory;
+            if (isInt)
+            {
+                SysvMv* m = &mv[nm++];
+                m->arg = i; m->sOff = e * 8; m->sW = 8;
+                if (nextI < 6) { m->dk = 0; m->di = (u8)nextI; nextI++; }
+                else { m->dk = 2; m->di = 0; m->doff = stkBytes; stkBytes += 8; }
+                if (addr) { m->sk = 2; m->sBase = 0; }
+                else if (vecWide)
+                {
+                    m->sk = aRbp[i] != 0 ? 4 : 3;
+                    m->sBase = aRbp[i] != 0 ? aRbp[i] : (i32)aStage[i];
+                }
+                else { m->sk = 0; m->sv = av; }
+                lastXm = 0xFFFFFFFFu;
+            }
+            else
+            {
+                /* SSE-family: SseUp extends the previous xmm slot */
+                if (ec == AbiEightClass::SseUp && lastXm != 0xFFFFFFFFu &&
+                    mv[lastXm].dk == 1 && mv[lastXm].sW == 8)
+                { mv[lastXm].sW = 16; continue; }
+                SysvMv* m = &mv[nm++];
+                m->arg = i; m->sOff = e * 8; m->sW = 8;
+                bool scalarXmm = ty->kind == IrTypeKind::Float ||
+                    (ty->kind == IrTypeKind::Vector && sz <= 16);
+                if (nXmm < 8)
+                {
+                    m->dk = 1; m->di = (u8)nXmm; nXmm++; alUsed++;
+                    if (scalarXmm) { m->sk = 1; m->sv = av; }
+                    else if (addr) { m->sk = 2; m->sBase = 0; }
+                    else if (vecWide)
+                    {
+                        m->sk = aRbp[i] != 0 ? 4 : 3;
+                        m->sBase = aRbp[i] != 0 ? aRbp[i] : (i32)aStage[i];
+                    }
+                    else { m->sk = 1; m->sv = av; }
+                    lastXm = nm - 1;
+                }
+                else
+                {
+                    m->dk = 2; m->di = 0; m->doff = stkBytes; stkBytes += 8;
+                    lastXm = 0xFFFFFFFFu;
+                    if (scalarXmm) { m->sk = 1; m->sv = av; }
+                    else if (addr) { m->sk = 2; m->sBase = 0; }
+                    else if (vecWide)
+                    {
+                        m->sk = aRbp[i] != 0 ? 4 : 3;
+                        m->sBase = aRbp[i] != 0 ? aRbp[i] : (i32)aStage[i];
+                    }
+                    else { m->sk = 1; m->sv = av; }
+                }
+            }
+        }
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+    }
+    u32 nStack = stkBytes;
+
+    /* sibcall gate — same contract as the Pointer path */
+    IrType* frt = c->func->retType;
+    bool retMatch = rt != null && frt != null &&
+        rt->kind == frt->kind && rt->width == frt->width;
+    bool tailPos = true;
+    for (u32 ui = 0; ui < inst->base.nusers; ui++)
+    {
+        IrInst* u = inst->base.users[ui];
+        if (u == null || u->opcode != IrOpcode::Ret) { tailPos = false; break; }
+    }
+    bool musttail = (inst->flags & INST_FLAG_MUSTTAIL) != 0;
+    bool sib = c->naked == 0 && nStack == 0 && retMatch && tailPos &&
+        fv->kind == IrValueKind::Func &&
+        (inst->flags & (INST_FLAG_TAIL | INST_FLAG_MUSTTAIL)) != 0;
+    if (musttail && !sib)
+        c->emit("\t.error \"musttail call cannot be lowered to a sibcall\"\n");
+
+    /* pass 2: stash layout inside the outgoing area:
+     * [stack args][addr slots 8B][vec stage][rdi/rsi/rcx save 24B] */
+    u32 addrBase = stkBytes;
+    u32 stageBase = addrBase + nAddr * 8;
+    u32 saveBase = stageBase + stageBytes;
+    u32 subBytes = saveBase + (needSave ? 24 : 0);
+    subBytes = (subBytes + 15) / 16 * 16;
+    if (subBytes > 0)
+    {
+        c->emit("\tsubq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
+    }
+
+    /* resolve per-arg stash indices to byte offsets and patch moves */
+    for (u32 i = 0; i < nargs; i++)
+    {
+        if (aAddr[i] != 0xFFFFFFFFu) aAddr[i] = addrBase + aAddr[i] * 8;
+        if (aStage[i] != 0xFFFFFFFFu) aStage[i] += stageBase;
+    }
+    for (u32 k = 0; k < nm; k++)
+    {
+        SysvMv* m = &mv[k];
+        if (m->sk == 2) m->sBase = (i32)aAddr[m->arg];
+        else if (m->sk == 3) m->sBase = (i32)aStage[m->arg];
+        else if (m->sk == 4) m->sBase = aRbp[m->arg];
+    }
+
+    /* stash phase: aggregate addresses -> slots (r10 free here),
+     * register-resident wide vectors -> stage area */
+    for (u32 i = 0; i < nargs; i++)
+    {
+        IrValue* av = inst->ops[i + 1];
+        if (aAddr[i] == 0xFFFFFFFFu && aStage[i] == 0xFFFFFFFFu) continue;
+        if (aAddr[i] != 0xFFFFFFFFu)
+        {
+            loadToReg(c, av, regs::SCRATCH_A, 64);
+            c->emit("\tmovq %r10, "); c->emitI64((i64)aAddr[i]);
+            c->emit("(%rsp)\n");
+        }
+        if (aStage[i] != 0xFFFFFFFFu && aRbp[i] == 0)
+        {
+            /* phys-resident wide vector: store full width to stage */
+            i32 vid = isVRegOperand(av) ? vmapFind(&c->vmap, av) : -1;
+            if (vid >= 0 && c->vregs[(usize)vid].klass == 1 &&
+                c->vregs[(usize)vid].phys >= 0)
+            {
+                u32 nb = typeSizeBytes(av->type);
+                emitVecMovMemPub(c, nb);
+                emitVecRegPub(c, (u8)c->vregs[(usize)vid].phys, nb);
+                c->emit(", "); c->emitI64((i64)aStage[i]); c->emit("(%rsp)\n");
+            }
+        }
+    }
+
+    /* save rdi/rsi/rcx once if any wholeMemory rep-movsq runs —
+     * they may still be sources for pending reg moves */
+    if (needSave)
+    {
+        c->emit("\tmovq %rdi, "); c->emitI64((i64)saveBase); c->emit("(%rsp)\n");
+        c->emit("\tmovq %rsi, "); c->emitI64((i64)saveBase + 8); c->emit("(%rsp)\n");
+        c->emit("\tmovq %rcx, "); c->emitI64((i64)saveBase + 16); c->emit("(%rsp)\n");
+    }
+
+    /* stack phase: wholeMemory copies first (rep movsq), then
+     * eightbyte stack moves — all pure memory dsts */
+    for (u32 i = 0; i < nargs; i++)
+    {
+        if (aMem[i] == 0) continue;
+        u8 sk = aMem[i]; /* 1=addr obj, 2= staged rsp, 3=spill rbp */
+        i32 sb = sk == 1 ? (i32)aAddr[i] : (sk == 2 ? (i32)aStage[i] : aRbp[i]);
+        emitSysvMemCpy(c, sk == 1 ? 0 : (sk == 2 ? 1 : 2), sb,
+                       aMemStk[i], (u64)aMemSz[i]);
+    }
+    for (u32 k = 0; k < nm; k++)
+        if (mv[k].dk == 2) emitSysvStackMove(c, &mv[k]);
+    if (needSave)
+    {
+        c->emit("\tmovq "); c->emitI64((i64)saveBase); c->emit("(%rsp), %rdi\n");
+        c->emit("\tmovq "); c->emitI64((i64)saveBase + 8); c->emit("(%rsp), %rsi\n");
+        c->emit("\tmovq "); c->emitI64((i64)saveBase + 16); c->emit("(%rsp), %rcx\n");
+    }
+
+    /* register phase: one parallel copy over gpr+xmm dsts.
+     * Same wait-edge/cycle-break discipline as the Pointer path;
+     * r10 breaks gpr cycles, xmm15 xmm cycles, unclobberable mem
+     * sources emit last. */
+    u32 nr = 0;
+    for (u32 k = 0; k < nm; k++) if (mv[k].dk <= 1) nr++;
+    if (nr > 0)
+    {
+        u32* ridx = alloc<u32>((usize)nr);
+        i32* stok = alloc<i32>((usize)nr);
+        i32* dtok = alloc<i32>((usize)nr);
+        u8* done = alloc<u8>((usize)nr);
+        u8* mark = alloc<u8>((usize)nr);
+        u32* cyc = alloc<u32>((usize)nr);
+        u32 m = 0;
+        for (u32 k = 0; k < nm; k++)
+        {
+            if (mv[k].dk > 1) continue;
+            ridx[m] = k;
+            stok[m] = sysvSrcTok(c, &mv[k]);
+            dtok[m] = mv[k].dk == 0 ? (i32)argRegPhys(mv[k].di)
+                                     : 0x100 + (i32)mv[k].di;
+            done[m] = 0; mark[m] = 0; m++;
+        }
+        u32 rem = nr;
+        while (rem > 0)
+        {
+            bool prog = false;
+            for (u32 i = 0; i < nr; i++)
+            {
+                if (done[i]) continue;
+                bool blocked = false;
+                for (u32 j = 0; j < nr; j++)
+                    if (!done[j] && j != i && stok[j] == dtok[i])
+                    { blocked = true; break; }
+                if (!blocked)
+                {
+                    emitSysvRegMove(c, &mv[ridx[i]]);
+                    done[i] = 1; rem--; prog = true;
+                }
+            }
+            if (prog) continue;
+            u32 start = 0;
+            for (u32 i = 0; i < nr; i++)
+                if (!done[i]) { start = i; break; }
+            u32 kc = 0; u32 cur = start; u32 repPos = nr;
+            while (true)
+            {
+                if (mark[cur] != 0)
+                {
+                    for (u32 t = 0; t < kc; t++)
+                        if (cyc[t] == cur) { repPos = t; break; }
+                    break;
+                }
+                mark[cur] = 1; cyc[kc++] = cur;
+                u32 nxt = nr;
+                for (u32 j = 0; j < nr; j++)
+                    if (!done[j] && stok[j] == dtok[cur]) { nxt = j; break; }
+                if (nxt == nr) { repPos = nr; break; }
+                cur = nxt;
+            }
+            if (repPos == nr || repPos >= kc)
+            {
+                for (u32 i = 0; i < nr; i++)
+                    if (!done[i])
+                    {
+                        emitSysvRegMove(c, &mv[ridx[i]]);
+                        done[i] = 1; rem--;
+                        break;
+                    }
+                continue;
+            }
+            u32 iFirst = cyc[repPos];
+            SysvMv* fm = &mv[ridx[iFirst]];
+            if (stok[iFirst] < 0)
+            {
+                for (u32 t = kc; t-- > repPos + 1; )
+                {
+                    u32 idx = cyc[t];
+                    emitSysvRegMove(c, &mv[ridx[idx]]);
+                    done[idx] = 1; rem--;
+                }
+                emitSysvRegMove(c, fm);
+                done[iFirst] = 1; rem--;
+            }
+            else if (stok[iFirst] >= 0x100)
+            {
+                /* xmm cycle: stage first's src in xmm15 */
+                loadXmmArg(c, fm->sv, regs::XMM15);
+                for (u32 t = kc; t-- > repPos + 1; )
+                {
+                    u32 idx = cyc[t];
+                    emitSysvRegMove(c, &mv[ridx[idx]]);
+                    done[idx] = 1; rem--;
+                }
+                simdMoveRegRegPub(c, regs::XMM15, fm->di,
+                                  (u32)(fm->sW <= 16 ? 16 : fm->sW));
+                done[iFirst] = 1; rem--;
+            }
+            else
+            {
+                /* gpr cycle: stage first's src in r10 — only vreg
+                 * sources can head a gpr cycle (mem srcs are
+                 * unclobberable -> stok<0 branch above) */
+                loadToReg(c, fm->sv, regs::SCRATCH_A, 64);
+                for (u32 t = kc; t-- > repPos + 1; )
+                {
+                    u32 idx = cyc[t];
+                    emitSysvRegMove(c, &mv[ridx[idx]]);
+                    done[idx] = 1; rem--;
+                }
+                c->emit("\tmovq %r10, ");
+                c->emit(regName(argRegPhys(fm->di))); c->emitLine("");
+                done[iFirst] = 1; rem--;
+            }
+            for (u32 i = 0; i < nr; i++) mark[i] = 0;
+        }
+        dealloc<u32>(ridx); dealloc<i32>(stok); dealloc<i32>(dtok);
+        dealloc<u8>(done); dealloc<u8>(mark); dealloc<u32>(cyc);
+    }
+
+    /* varargs: AL = number of vector regs used */
+    IrType* fty = fv->kind == IrValueKind::Func ? ((IrFunc*)fv)->base.type : null;
+    if (fty != null && fty->isVararg)
+    {
+        c->emit("\tmovb $"); c->emitU64((u64)alUsed); c->emitLine(", %al");
+    }
+
+    if (sib)
+    {
+        if (subBytes > 0)
+        {
+            c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
+        }
+        if (callSret) emitSretPtr(c, inst, true);
+        emitSibcallTail(c, fv, fname);
+    }
+    else
+    {
+        if (callSret) emitSretPtr(c, inst, false);
+        emitCallTarget(c, fv, fname);
+        if (subBytes > 0)
+        {
+            c->emit("\taddq $"); c->emitI64((i64)subBytes); c->emit(", %rsp\n");
+        }
+        emitCallResultSysV(c, inst, abi);
+    }
+
+    dealloc<SysvMv>(mv);
+    dealloc<u32>(aAddr); dealloc<u32>(aStage); dealloc<i32>(aRbp);
+    dealloc<u8>(aMem); dealloc<u32>(aMemSz); dealloc<u32>(aMemStk);
+}
+
+/* SysV call result staging: the result "value" for aggregates is
+ * the address of the pre-scanned frame slot. wholeMemory returns
+ * were written there by the callee via sret; register-class
+ * returns arrive in rax/rdx/xmm0/xmm1 per eightbyte class and are
+ * stored into the slot now. */
+pub void emitCallResultSysV(EmitCtx* c, IrInst* inst, AbiKind abi)
+{
+    if (inst->base.type == null || inst->base.type->kind == IrTypeKind::Void)
+        return;
+    IrType* rt = inst->base.type;
+    u32 dvid = c->vregFor(&inst->base);
+
+    /* scalar returns keep the Pointer-path behaviour */
+    if (rt->kind != IrTypeKind::Struct && rt->kind != IrTypeKind::Array &&
+        rt->kind != IrTypeKind::Union && rt->kind != IrTypeKind::Vector)
+    {
+        if (typeIsSse(rt))
+        {
+            i32 dp = (i32)c->vregs[(usize)dvid].phys;
+            if (dp >= 0 && c->vregs[(usize)dvid].klass == 1)
+            {
+                c->emit("\tmovaps "); emitXmmReg(c, 0); c->emit(", ");
+                emitXmmReg(c, (u8)dp); c->emitLine("");
+            }
+            else if (dp < 0)
+            {
+                u32 rsz = typeSizeBytes(rt);
+                c->emit(rsz <= 4 ? "\tmovss " : (rsz <= 8 ? "\tmovsd " : "\tmovups "));
+                emitXmmReg(c, 0); c->emit(", -");
+                c->emitI64((i64)spillOff(c, c->vregs[(usize)dvid].slot));
+                c->emit("(%rbp)\n");
+            }
+            return;
+        }
+        u32 w = rt->kind == IrTypeKind::Int ? rt->width : 64;
+        storeToVReg(c, dvid, regs::RAX, w);
+        return;
+    }
+
+    /* vector returns <=16B arrive whole in xmm0 */
+    if (rt->kind == IrTypeKind::Vector && typeSizeBytes(rt) <= 16)
+    {
+        i32 dp = (i32)c->vregs[(usize)dvid].phys;
+        u32 nb = typeSizeBytes(rt);
+        if (dp >= 0 && c->vregs[(usize)dvid].klass == 1)
+        {
+            simdMoveRegRegPub(c, 0, (u8)dp, nb);
+        }
+        else if (dp < 0)
+        {
+            emitVecMovMemPub(c, nb);
+            emitXmmReg(c, 0); c->emit(", -");
+            c->emitI64((i64)spillOff(c, c->vregs[(usize)dvid].slot));
+            c->emit("(%rbp)\n");
+        }
+        return;
+    }
+
+    AbiTypeClasses cl;
+    if (!muvmAbiClassifyType(c->ictx, rt, abi, &cl))
+    {
+        emitCallResult(c, inst);
+        return;
+    }
+    i32 off = allocaOffOf(c, &inst->base);
+    if (off < 0)
+    {
+        c->emit("\t# isel: sysv call result slot missing\n");
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+        return;
+    }
+
+    if (cl.wholeMemory)
+    {
+        /* sret already wrote the object; vector results still need
+         * loading into the xmm home from the slot */
+        if (rt->kind == IrTypeKind::Vector)
+        {
+            u32 nb = typeSizeBytes(rt);
+            i32 dp = (i32)c->vregs[(usize)dvid].phys;
+            if (dp >= 0 && c->vregs[(usize)dvid].klass == 1)
+            {
+                emitVecMovMemPub(c, nb);
+                c->emit("-"); c->emitI64((i64)off); c->emit("(%rbp), ");
+                emitVecRegPub(c, (u8)dp, nb); c->emitLine("");
+            }
+            else if (dp < 0)
+            {
+                emitVecMovMemPub(c, nb);
+                c->emit("-"); c->emitI64((i64)off); c->emit("(%rbp), ");
+                emitVecRegPub(c, regs::XMM15, nb); c->emitLine("");
+                emitVecMovMemPub(c, nb);
+                emitVecRegPub(c, regs::XMM15, nb); c->emit(", -");
+                c->emitI64((i64)spillOff(c, c->vregs[(usize)dvid].slot));
+                c->emit("(%rbp)\n");
+            }
+        }
+        /* aggregates: vreg = &slot (same as Pointer path tail) */
+        if (rt->kind != IrTypeKind::Vector)
+        {
+            if (c->vregs[(usize)dvid].phys >= 0)
+            {
+                c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), ");
+                c->emit(regName((u8)c->vregs[(usize)dvid].phys)); c->emitLine("");
+            }
+            else
+            {
+                c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), %r10\n");
+                storeToVReg(c, dvid, regs::R10, 64);
+            }
+        }
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+        return;
+    }
+
+    /* register-class aggregate/vector return: walk eightbytes,
+     * store each from its return reg into the result slot.
+     * INTEGER -> rax then rdx; SSE -> xmm0 then xmm1 (SSEUP shares
+     * the previous xmm's high half -> the slot move is 16B). */
+    {
+        u32 gI = 0; u32 xI = 0; u32 xW = 0; /* xW: pending xmm slot width */
+        u32 e = 0;
+        while (e < cl.nEight)
+        {
+            AbiEightClass ec = cl.eight[e];
+            if (ec == AbiEightClass::Integer || ec == AbiEightClass::NoClass ||
+                ec == AbiEightClass::Memory)
+            {
+                /* gpr eightbyte -> rax (first) / rdx (second) */
+                if (gI < 2)
+                {
+                    c->emit("\tmovq "); c->emit(gI == 0 ? "%rax" : "%rdx");
+                    c->emit(", -"); c->emitI64((i64)off - (i64)(e * 8));
+                    c->emit("(%rbp)\n");
+                }
+                gI++; e++;
+                xW = 0;
+            }
+            else
+            {
+                /* xmm slot: SSE starts new reg, SSEUP extends to 16B */
+                u32 wid = 8;
+                if (e + 1 < cl.nEight &&
+                    (cl.eight[e + 1] == AbiEightClass::SseUp))
+                    wid = 16;
+                if (xI < 2)
+                {
+                    c->emit(wid <= 8 ? "\tmovsd " : "\tmovups ");
+                    emitXmmReg(c, (u8)xI);
+                    c->emit(", -"); c->emitI64((i64)off - (i64)(e * 8));
+                    c->emit("(%rbp)\n");
+                }
+                xI++; xW = wid;
+                e += wid / 8;
+            }
+        }
+    }
+    /* vreg = &slot */
+    if (rt->kind == IrTypeKind::Vector)
+    {
+        /* vector value: reload full width from the slot */
+        u32 nb = typeSizeBytes(rt);
+        i32 dp = (i32)c->vregs[(usize)dvid].phys;
+        if (dp >= 0 && c->vregs[(usize)dvid].klass == 1)
+        {
+            emitVecMovMemPub(c, nb);
+            c->emit("-"); c->emitI64((i64)off); c->emit("(%rbp), ");
+            emitVecRegPub(c, (u8)dp, nb); c->emitLine("");
+        }
+        else if (dp < 0)
+        {
+            emitVecMovMemPub(c, nb);
+            c->emit("-"); c->emitI64((i64)off); c->emit("(%rbp), ");
+            emitVecRegPub(c, regs::XMM15, nb); c->emitLine("");
+            emitVecMovMemPub(c, nb);
+            emitVecRegPub(c, regs::XMM15, nb); c->emit(", -");
+            c->emitI64((i64)spillOff(c, c->vregs[(usize)dvid].slot));
+            c->emit("(%rbp)\n");
+        }
+    }
+    else
+    {
+        if (c->vregs[(usize)dvid].phys >= 0)
+        {
+            c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), ");
+            c->emit(regName((u8)c->vregs[(usize)dvid].phys)); c->emitLine("");
+        }
+        else
+        {
+            c->emit("\tleaq -"); c->emitI64((i64)off); c->emit("(%rbp), %r10\n");
+            storeToVReg(c, dvid, regs::R10, 64);
+        }
+    }
+    if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+}
+
 pub void iselCall(EmitCtx* c, IrInst* inst)
 {
     c->memClear();
@@ -340,9 +1164,9 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
                     fv->kind != IrValueKind::Global;
     str fname = indirect ? str::empty() : asmSymName(fv);
     u32 nargs = inst->nops > 1 ? inst->nops - 1 : 0;
-    if (nargs > 32)
+    if (sysvCallAbi(fv) == AbiKind::SysV_X86_64)
     {
-        c->emit("\t# isel: too many call args\n");
+        iselCallSysV(c, inst, fv, fname);
         return;
     }
 
@@ -360,10 +1184,12 @@ pub void iselCall(EmitCtx* c, IrInst* inst)
     /* classify each arg; int->rdi..r9, sse->xmm0-7, overflow->stack.
      * Stack offsets accumulate argStackFootprint so the callee's
      * emitArgMoves computes byte-identical offsets (B2). */
-    ArgClass* cls = alloc<ArgClass>(32);
-    u8* dstK = alloc<u8>(32);    /* 0=int reg idx, 1=xmm reg idx, 2=stack */
-    u8* dstI = alloc<u8>(32);
-    u32* dstOff = alloc<u32>(32); /* stack byte offset (dstK==2 only) */
+    usize capA = (usize)nargs;
+    if (capA == 0) capA = 1;
+    ArgClass* cls = alloc<ArgClass>(capA);
+    u8* dstK = alloc<u8>(capA);    /* 0=int reg idx, 1=xmm reg idx, 2=stack */
+    u8* dstI = alloc<u8>(capA);
+    u32* dstOff = alloc<u32>(capA); /* stack byte offset (dstK==2 only) */
     u32 nextI = callSret ? 1 : 0;
     u32 nXmm = 0;
     u32 stkBytes = 0;

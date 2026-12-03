@@ -7,6 +7,7 @@ import muvm::irtypes {
 import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr, irOpcodeIsAtomic };
 import muvm::irMetadata { funcIsHot, funcIsCold, funcIsNaked };
 import muvm::regalloc::graph { graphAssignNodes };
+import muvm::abi { AbiKind, AbiTypeClasses, AbiEightClass, muvmAbiForFunc, muvmAbiClassifyType, muvmAbiRetSret };
 import std::string { String };
 import std::mman { alloc, dealloc, copy };
 import std::vec { Vec };
@@ -17,7 +18,7 @@ use muvm::target::primary::x86_64::_linux::regs;
 use muvm::target::primary::x86_64::_linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, argStackFootprint, sseArgMoveBytes, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::_linux::prologue;
 
-use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, allocaOffOf, allocaSizeOf, allocaSlotFor, argRegPhys, asmSymName, blockIndexOf, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, memAddrFold, memAddrKey, memKeyMayAlias, memTypeTag, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFree };
+use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, allocaOffOf, allocaSizeOf, allocaSlotFor, argRegPhys, asmSymName, blockIndexOf, canonAddr, clangifyAsm, emitFuncBeginComment, emitFuncEndComment, emitFuncLabelComment, emitUnimplemented, emitXmmReg, gepFoldRoot, instHasDef, intSfx, isVRegOperand, loadToReg, memAddrFold, memAddrKey, memKeyMayAlias, memTypeTag, regForWidth, regName, regW, spillOff, storeToVReg, framelessAlignSub, useRbpFrame, vmapFind, vmapFree, emitRepMovs };
 use muvm::target::primary::x86_64::_linux::isel_int { iselAbs, iselAlu, iselBitop, iselCast, iselDivRem, iselICmp, iselMinMax, iselMulHi, iselSelect, iselShift };
 use muvm::target::primary::x86_64::_linux::isel_mem { iselAlloca, iselExtractValue, iselGep, iselInsertValue, iselLoad, iselStore };
 use muvm::target::primary::x86_64::_linux::isel_float { iselFAbs, iselFArith, iselFCast, iselFCmp, iselFma };
@@ -256,7 +257,14 @@ pub void emitArgIn(EmitCtx* c, IrValue* av, u8 srcK, u8 srcP, i32 srcOff)
 {
     u32 vid = c->vregFor(av);
     VReg* r = &c->vregs[(usize)vid];
+    /* aggregate-typed args are addresses (Pointer ABI) — width is the
+     * pointer width, not the aggregate's byte size in ->width */
     u32 w = av->type != null ? av->type->width : 64;
+    if (av->type != null &&
+        (av->type->kind == IrTypeKind::Struct ||
+         av->type->kind == IrTypeKind::Array ||
+         av->type->kind == IrTypeKind::Union))
+        w = 64;
     if (srcK == 0)
     {
         /* gpr arg reg -> vreg loc */
@@ -373,6 +381,326 @@ pub void emitArgIn(EmitCtx* c, IrValue* av, u8 srcK, u8 srcP, i32 srcOff)
     }
 }
 
+
+/* SysV incoming params (docs/abi.md): aggregate params arrive as
+ * per-eightbyte register/stack data, not a pointer — materialize
+ * the object into an alloca slot and point the vreg at it. Scalar
+ * params keep the Pointer-path parallel copy. Materialization
+ * stores only READ incoming regs, so they emit before any home
+ * write can clobber them; wholeMemory copies run last (they need
+ * rdi/rsi/rcx, dead once every param is consumed). */
+pub void emitArgMovesSysV(EmitCtx* c)
+{
+    IrFunc* f = c->func;
+    u32 n = f->nargs;
+    if (n == 0) return;
+    AbiKind abi = muvmAbiForFunc(f);
+    u32 nextI = c->sretPtrOff >= 0 ? 1 : 0;
+    u32 nXmm = 0;
+    i32 stkCur = 0;
+
+    /* pass A: aggregate materialization + collect scalar moves and
+     * deferred wholeMemory copies. Streams advance in param order
+     * exactly like the caller's walk. */
+    u32 cap = n * 9 + 8;
+    /* scalar move arrays (emitArgIn-compatible) */
+    IrValue** avs = alloc<IrValue*>((usize)cap);
+    u8* srcKs = alloc<u8>((usize)cap);
+    u8* srcPs = alloc<u8>((usize)cap);
+    i32* srcOs = alloc<i32>((usize)cap);
+    i32* sTok = alloc<i32>((usize)cap);
+    i32* dTok = alloc<i32>((usize)cap);
+    u8* done = alloc<u8>((usize)cap);
+    u8* mark = alloc<u8>((usize)cap);
+    u32* cyc = alloc<u32>((usize)cap);
+    /* wholeMemory copies: src stack off, dst slot off, size */
+    u32* mcSrc = alloc<u32>((usize)n);
+    i32* mcDst = alloc<i32>((usize)n);
+    u32* mcSz = alloc<u32>((usize)n);
+    u32 nMc = 0;
+    u32 m = 0;
+
+    for (u32 a = 0; a < n; a++)
+    {
+        IrValue* av = f->args[a];
+        if (av == null) continue;
+        IrType* ty = av->type;
+        /* array-to-pointer decay at the parameter position — the
+         * caller passed the address as one INTEGER eightbyte (see
+         * iselCallSysV); classify the param as that pointer */
+        if (ty != null && ty->kind == IrTypeKind::Array) ty = null;
+        AbiTypeClasses cl;
+        bool okc = ty != null && muvmAbiClassifyType(c->ictx, ty, abi, &cl);
+        u32 vid = c->vregFor(av);
+        bool dead = c->vregs[(usize)vid].nuses == 0;
+
+        /* vectors <=16B are register-class VALUES (one xmm slot for
+         * the SSE+SSEUP pair) — emitArgIn moves them at full width;
+         * only aggregates (struct/array/union, address semantics)
+         * and wide vectors take the eightbyte slot walk */
+        bool vecSmall = ty != null && ty->kind == IrTypeKind::Vector &&
+                        typeSizeBytes(ty) <= 16;
+        if (!okc || cl.nEight == 0 || cl.wholeMemory == false &&
+            !(ty->kind == IrTypeKind::Struct || ty->kind == IrTypeKind::Array ||
+              ty->kind == IrTypeKind::Union ||
+              (ty->kind == IrTypeKind::Vector && !vecSmall)))
+        {
+            /* scalar-ish param: single move via emitArgIn */
+            u8 sk = 2; u8 sp = 0; i32 so = 0;
+            bool xmm = ty != null && typeIsSse(ty);
+            if (xmm)
+            {
+                if (nXmm < 8) { sk = 1; sp = (u8)nXmm; nXmm++; }
+                else { so = 16 + stkCur; stkCur += vecSmall ? 16 : 8; }
+            }
+            else
+            {
+                u32 ri = nextI;
+                if (ri < 6) { sk = 0; sp = argRegPhys((u8)ri); nextI++; }
+                else { so = 16 + stkCur; stkCur += 8; }
+            }
+            if (!dead)
+            {
+                avs[m] = av; srcKs[m] = sk; srcPs[m] = sp; srcOs[m] = so;
+                VReg* r = &c->vregs[(usize)vid];
+                i32 st = -1;
+                if (sk == 0) st = (i32)sp;
+                else if (sk == 1) st = 0x100 + (i32)sp;
+                i32 dt = -1;
+                if (r->phys >= 0)
+                {
+                    if (sk == 0 && r->klass != 1) dt = (i32)r->phys;
+                    else if (sk == 1 && r->klass == 1) dt = 0x100 + (i32)r->phys;
+                    else if (sk == 2 && r->klass != 1) dt = (i32)r->phys;
+                }
+                sTok[m] = st; dTok[m] = dt; done[m] = 0; mark[m] = 0; m++;
+            }
+            if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+            continue;
+        }
+
+        if (cl.wholeMemory)
+        {
+            /* deferred: stack block -> materialization slot (or, for
+             * vectors, reload path — rare, comment) */
+            u32 sz = typeSizeBytes(ty);
+            if (ty->kind == IrTypeKind::Vector)
+            {
+                c->emit("\t# isel: sysv wide vector param unsupported\n");
+                stkCur += (i32)((sz + 15) / 16 * 16);
+                if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+                continue;
+            }
+            mcSrc[nMc] = (u32)(16 + stkCur);
+            mcDst[nMc] = allocaSlotFor(c, av, (sz + 15) / 16 * 16);
+            mcSz[nMc] = sz; nMc++;
+            stkCur += (i32)((sz + 15) / 16 * 16);
+            /* vreg = &slot now (bytes arrive in phase C) */
+            if (!dead)
+            {
+                c->emit("\tleaq -"); c->emitI64((i64)mcDst[nMc-1]);
+                c->emit("(%rbp), %r10\n");
+                storeToVReg(c, vid, regs::R10, 64);
+            }
+            if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+            continue;
+        }
+
+        /* aggregate param: materialize eightbytes into alloca slot */
+        i32 slot = allocaSlotFor(c, av, (typeSizeBytes(ty) + 15) / 16 * 16);
+        i32 lastXm = -1; /* xmm reg index of the pending SSE eightbyte —
+                          * a following SseUp reads its HIGH half (movhpd)
+                          * and consumes no new stream slot */
+        for (u32 e = 0; e < cl.nEight; e++)
+        {
+            AbiEightClass ec = cl.eight[e];
+            bool isInt = ec == AbiEightClass::Integer || ec == AbiEightClass::NoClass ||
+                         ec == AbiEightClass::Memory;
+            /* dst byte offset within slot: e*8; store at rbp-(slot-8e) */
+            i64 dstOff = (i64)slot - (i64)(e * 8);
+            /* incoming source */
+            u8 sk = 2; u8 sp = 0; i32 so = 0; bool hi = false;
+            if (isInt)
+            {
+                u32 ri = nextI;
+                if (ri < 6) { sk = 0; sp = argRegPhys((u8)ri); nextI++; }
+                else { so = 16 + stkCur; stkCur += 8; }
+                lastXm = -1;
+            }
+            else if (ec == AbiEightClass::SseUp && lastXm >= 0)
+            {
+                /* high half of the previous xmm — no stream advance */
+                sk = 1; sp = (u8)lastXm; hi = true;
+            }
+            else if (nXmm < 8)
+            {
+                sk = 1; sp = (u8)nXmm; nXmm++; lastXm = (i32)sp;
+            }
+            else
+            {
+                so = 16 + stkCur; stkCur += 8; lastXm = -1;
+            }
+            /* emit store now — reads incoming regs before any home
+             * write (phase A runs first) */
+            if (sk == 0)
+            {
+                c->emit("\tmovq "); c->emit(regName(sp)); c->emit(", -");
+                c->emitI64(dstOff); c->emit("(%rbp)\n");
+            }
+            else if (sk == 1)
+            {
+                c->emit(hi ? "\tmovhpd " : "\tmovsd ");
+                emitXmmReg(c, sp); c->emit(", -");
+                c->emitI64(dstOff); c->emit("(%rbp)\n");
+            }
+            else
+            {
+                c->emit("\tmovq "); c->emitI64((i64)so); c->emit("(%rbp), %r10\n");
+                c->emit("\tmovq %r10, -"); c->emitI64(dstOff); c->emit("(%rbp)\n");
+            }
+        }
+        /* vreg = &slot */
+        if (!dead)
+        {
+            c->emit("\tleaq -"); c->emitI64((i64)slot); c->emit("(%rbp), %r10\n");
+            storeToVReg(c, vid, regs::R10, 64);
+        }
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+    }
+
+    /* phase B: scalar parallel copy (same wait-edge resolver) */
+    u32 rem = m;
+    while (rem > 0)
+    {
+        bool prog = false;
+        for (u32 i = 0; i < m; i++)
+        {
+            if (done[i]) continue;
+            bool blocked = false;
+            if (dTok[i] >= 0)
+                for (u32 j = 0; j < m; j++)
+                    if (!done[j] && j != i && sTok[j] == dTok[i])
+                    { blocked = true; break; }
+            if (!blocked)
+            {
+                emitArgIn(c, avs[i], srcKs[i], srcPs[i], srcOs[i]);
+                done[i] = 1; rem--; prog = true;
+            }
+        }
+        if (prog) continue;
+        u32 start = m;
+        for (u32 i = 0; i < m; i++)
+            if (!done[i]) { start = i; break; }
+        u32 kc = 0;
+        u32 cur = start;
+        u32 repPos = m;
+        while (true)
+        {
+            if (mark[cur] != 0)
+            {
+                for (u32 t = 0; t < kc; t++)
+                    if (cyc[t] == cur) { repPos = t; break; }
+                break;
+            }
+            mark[cur] = 1; cyc[kc++] = cur;
+            u32 nxt = m;
+            for (u32 j = 0; j < m; j++)
+                if (!done[j] && sTok[j] == dTok[cur]) { nxt = j; break; }
+            if (nxt == m) { repPos = m; break; }
+            cur = nxt;
+        }
+        if (repPos == m || repPos >= kc)
+        {
+            for (u32 i = 0; i < m; i++)
+                if (!done[i])
+                {
+                    emitArgIn(c, avs[i], srcKs[i], srcPs[i], srcOs[i]);
+                    done[i] = 1; rem--; break;
+                }
+            continue;
+        }
+        u32 iFirst = cyc[repPos];
+        if (srcKs[iFirst] == 2)
+        {
+            for (u32 t = kc; t-- > repPos + 1; )
+            {
+                u32 idx = cyc[t];
+                emitArgIn(c, avs[idx], srcKs[idx], srcPs[idx], srcOs[idx]);
+                done[idx] = 1; rem--;
+            }
+            emitArgIn(c, avs[iFirst], srcKs[iFirst], srcPs[iFirst], srcOs[iFirst]);
+            done[iFirst] = 1; rem--;
+        }
+        else
+        {
+            bool xmmCyc = sTok[iFirst] >= 0x100;
+            if (xmmCyc)
+            {
+                c->emit("\tmovaps "); emitXmmReg(c, (u8)srcPs[iFirst]);
+                c->emit(", "); emitXmmReg(c, regs::XMM15); c->emitLine("");
+            }
+            else
+            {
+                c->emit("\tmovq "); c->emit(regName((u8)srcPs[iFirst]));
+                c->emit(", %r10\n");
+            }
+            for (u32 t = kc; t-- > repPos + 1; )
+            {
+                u32 idx = cyc[t];
+                emitArgIn(c, avs[idx], srcKs[idx], srcPs[idx], srcOs[idx]);
+                done[idx] = 1; rem--;
+            }
+            if (xmmCyc)
+            {
+                /* head's src was staged in xmm15 before the tail
+                 * copies ran; now write it into head's xmm home.
+                 * Cycle members always have phys homes (spill dsts
+                 * never join cycles — dtok=-1). */
+                i32 dv = isVRegOperand(avs[iFirst]) ? vmapFind(&c->vmap, avs[iFirst]) : -1;
+                if (dv >= 0 && c->vregs[(usize)dv].phys >= 0 &&
+                    c->vregs[(usize)dv].klass == 1)
+                {
+                    c->emit("\tmovaps "); emitXmmReg(c, regs::XMM15); c->emit(", ");
+                    emitXmmReg(c, (u8)c->vregs[(usize)dv].phys); c->emitLine("");
+                }
+            }
+            else
+            {
+                c->emit("\tmovq %r10, ");
+                /* first's dst — recover via its vreg home; spill dsts
+                 * never join cycles today but keep the spill form */
+                i32 dv = isVRegOperand(avs[iFirst]) ? vmapFind(&c->vmap, avs[iFirst]) : -1;
+                if (dv >= 0 && c->vregs[(usize)dv].phys >= 0)
+                    c->emit(regName((u8)c->vregs[(usize)dv].phys));
+                else if (dv >= 0 && c->vregs[(usize)dv].slot >= 0)
+                {
+                    c->emit("-"); c->emitI64((i64)spillOff(c, c->vregs[(usize)dv].slot));
+                    c->emit("(%rbp)");
+                }
+                else
+                    c->emit("%r10");
+                c->emitLine("");
+            }
+            done[iFirst] = 1; rem--;
+        }
+        for (u32 i = 0; i < m; i++) mark[i] = 0;
+    }
+
+    /* phase C: wholeMemory copies — incoming stack block -> slot.
+     * rdi/rsi/rcx are dead now (every param consumed). */
+    for (u32 i = 0; i < nMc; i++)
+    {
+        c->emit("\tleaq "); c->emitI64((i64)mcSrc[i]); c->emit("(%rbp), %rsi\n");
+        c->emit("\tleaq -"); c->emitI64((i64)mcDst[i]); c->emit("(%rbp), %rdi\n");
+        emitRepMovs(c, (u64)mcSz[i]);
+    }
+
+    dealloc<IrValue*>(avs); dealloc<u8>(srcKs); dealloc<u8>(srcPs);
+    dealloc<i32>(srcOs); dealloc<i32>(sTok); dealloc<i32>(dTok);
+    dealloc<u8>(done); dealloc<u8>(mark); dealloc<u32>(cyc);
+    dealloc<u32>(mcSrc); dealloc<i32>(mcDst); dealloc<u32>(mcSz);
+}
+
 /* entry arg moves are a parallel copy: incoming ABI regs (fixed
  * sources) -> vreg homes (allocated destinations). Homes may alias
  * other args' incoming regs (swap cycles are legal allocations), so
@@ -393,6 +721,11 @@ pub void emitArgMoves(EmitCtx* c)
     }
     u32 n = f->nargs;
     if (n == 0) return;
+    if (muvmAbiForFunc(f) == AbiKind::SysV_X86_64)
+    {
+        emitArgMovesSysV(c);
+        return;
+    }
     usize an = (usize)n;
     IrValue** avs = alloc<IrValue*>(an);
     u8* srcKs = alloc<u8>(an);
@@ -941,14 +1274,39 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
      * returns are staged from rax:rdx by emitCallResult. */
     {
         IrType* frt = func->retType;
-        if (frt != null &&
-            (frt->kind == IrTypeKind::Struct ||
-             frt->kind == IrTypeKind::Array ||
-             frt->kind == IrTypeKind::Union) &&
-            typeSizeBytes(frt) > 16)
+        if (frt != null && frt->kind != IrTypeKind::Void &&
+            muvmAbiRetSret(ec.ictx, frt, muvmAbiForFunc(func)))
         {
             ec.allocaBytes += 16;
             ec.sretPtrOff = allocaSlotFor(&ec, &func->base, 8);
+        }
+        /* SysV aggregate params materialize into alloca slots —
+         * reserve them here so emitArgMovesSysV finds offsets */
+        if (muvmAbiForFunc(func) == AbiKind::SysV_X86_64 &&
+            func->args != null)
+        {
+            for (u32 pa = 0; pa < func->nargs; pa++)
+            {
+                IrValue* pav = func->args[pa];
+                if (pav == null || pav->type == null) continue;
+                IrType* pt = pav->type;
+                if (pt->kind == IrTypeKind::Struct ||
+                    pt->kind == IrTypeKind::Array ||
+                    pt->kind == IrTypeKind::Union)
+                {
+                    AbiTypeClasses pc;
+                    if (muvmAbiClassifyType(ec.ictx, pt,
+                            muvmAbiForFunc(func), &pc) &&
+                        !pc.wholeMemory)
+                    {
+                        u32 psz = typeSizeBytes(pt);
+                        ec.allocaBytes += (i32)((psz + 15) / 16 * 16);
+                        allocaSlotFor(&ec, pav,
+                            (psz + 15) / 16 * 16);
+                    }
+                    if (pc.eight != null) dealloc<AbiEightClass>(pc.eight);
+                }
+            }
         }
         for (u32 b = 0; b < func->nblocks; b++)
         {
@@ -959,11 +1317,24 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
                 IrInst* inst = bb->insts[i];
                 if (inst == null || inst->opcode != IrOpcode::Call) continue;
                 IrType* ct = inst->base.type;
-                if (ct == null ||
-                    (ct->kind != IrTypeKind::Struct &&
-                     ct->kind != IrTypeKind::Array &&
-                     ct->kind != IrTypeKind::Union))
-                    continue;
+                if (ct == null) continue;
+                bool isAgg = ct->kind == IrTypeKind::Struct ||
+                    ct->kind == IrTypeKind::Array ||
+                    ct->kind == IrTypeKind::Union;
+                bool needSlot = isAgg;
+                if (!needSlot && ct->kind == IrTypeKind::Vector &&
+                    inst->nops > 0 && inst->ops[0] != null &&
+                    inst->ops[0]->kind == IrValueKind::Func)
+                {
+                    AbiTypeClasses rc;
+                    if (muvmAbiClassifyType(ec.ictx, ct,
+                            muvmAbiForFunc((IrFunc*)inst->ops[0]), &rc))
+                    {
+                        needSlot = rc.wholeMemory;
+                        if (rc.eight != null) dealloc<AbiEightClass>(rc.eight);
+                    }
+                }
+                if (!needSlot) continue;
                 u32 csz = typeSizeBytes(ct);
                 if (csz == 0) csz = 8;
                 ec.allocaBytes += (i32)((csz + 15) / 16 * 16);
@@ -975,9 +1346,25 @@ pub str emitFuncAsm(IrFunc* func, IrContext* ctx)
     /* noEmit vregs (folded allocas/geps/icmp) emit no code — their
      * phys home is never written. Runs AFTER all noEmit marking
      * (alloca/gep folding happens post-regalloc). phys=-1 makes every
-     * reader fall through to loadToReg, which rematerializes. */
+     * reader fall through to loadToReg, which rematerializes.
+     * Arg vregs are exempt: identity-op aliasing (gep+0, bitcast)
+     * can mark a folded gep's vid noEmit while it IS the arg's vid —
+     * the arg's phys home IS written by emitArgMoves and readers
+     * cannot rematerialize an incoming register, so resetting phys
+     * would leave phys=-1/slot=-1 and emitArgIn would store to
+     * spillOff(-1) == 0(%rbp). */
+    u8* isArgVid = alloc<u8>((usize)(ec.nvregs > 0 ? ec.nvregs : 1));
+    for (u32 vi = 0; vi < ec.nvregs; vi++) isArgVid[vi] = 0;
+    for (u32 a = 0; a < func->nargs; a++)
+        if (func->args != null && func->args[a] != null)
+        {
+            u32 avid = ec.vregFor(func->args[a]);
+            if (avid < ec.nvregs) isArgVid[avid] = 1;
+        }
     for (u32 vi = 0; vi < ec.nvregs; vi++)
-        if (ec.vregs[vi].noEmit != 0) ec.vregs[vi].phys = -1;
+        if (ec.vregs[vi].noEmit != 0 && isArgVid[vi] == 0)
+            ec.vregs[vi].phys = -1;
+    dealloc<u8>(isArgVid);
 
     ec.forceFrame = funcNeedsFrame(func);
     ec.hasCalls = funcHasCalls(func);

@@ -6,6 +6,7 @@ import muvm::irtypes {
 };
 import muvm::irOps { IrOpcode, IrICmpPred, IrFCmpPred, irOpcodeStr };
 import muvm::regalloc::graph { graphAssignNodes };
+import muvm::abi { AbiKind, AbiTypeClasses, AbiEightClass, muvmAbiForFunc, muvmAbiClassifyType, muvmAbiRetSret };
 import std::string { String };
 import std::mman { alloc, dealloc, copy };
 import std::vec { Vec };
@@ -16,9 +17,9 @@ use muvm::target::primary::x86_64::_linux::regs;
 use muvm::target::primary::x86_64::_linux::linux { ArgClass, classifyArg, typeSizeBytes, typeIsSse, INT_ARG_REGS, SSE_ARG_REGS };
 use muvm::target::primary::x86_64::_linux::prologue;
 
-use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, emitRegExact, emitRepMovs, framelessAlignSub, intSfx, isVRegOperand, loadToReg, loadToXmm, regExactFor, regForWidth, regName, regW, spillOff, storeImmEncodable, storeToVReg, useRbpFrame, vmapFind };
+use muvm::target::primary::x86_64::_linux::core { EmitCtx, VReg, emitRegExact, emitXmmReg, emitRepMovs, framelessAlignSub, intSfx, isVRegOperand, loadToReg, loadToXmm, regExactFor, regForWidth, regName, regW, spillOff, storeImmEncodable, storeToVReg, useRbpFrame, vmapFind };
 use muvm::target::primary::x86_64::_linux::isel_int { emitCmpPair };
-use muvm::target::primary::x86_64::_linux::simd { simdCopyVec, simdLoadVec, simdLoadVecW, simdStoreVec, simdStoreRegRsp, simdLoadRspReg, emitVecMovMemPub, emitVecRegPub };
+use muvm::target::primary::x86_64::_linux::simd { simdCopyVec, simdLoadVec, simdLoadVecW, simdStoreVec, simdStoreRegRsp, simdLoadRspReg, emitVecMovMemPub, emitVecRegPub, simdMoveRegRegPub };
 use muvm::target::primary::x86_64::_linux::hostfeat { hostVecRegBytes };
 
 pub void emitBBLabelName(EmitCtx* c, IrValue* bv)
@@ -401,10 +402,204 @@ pub void emitEpilogue(EmitCtx* c)
     c->emitLine("\tretq");
 }
 
+/* SysV return: classify retTy per-eightbyte. wholeMemory -> sret
+ * copy to the rdi-stashed pointer; register results load each
+ * eightbyte from the object address into rax/rdx (INTEGER) or
+ * xmm0/xmm1 (SSE, SSEUP = high half -> 16B slot move). Scalar
+ * types keep the Pointer-path behaviour. */
+pub void iselRetSysV(EmitCtx* c, IrInst* inst, IrValue* rv, IrType* rt)
+{
+    AbiKind abi = muvmAbiForFunc(c->func);
+    AbiTypeClasses cl;
+    if (!muvmAbiClassifyType(c->ictx, rt, abi, &cl)) { emitEpilogue(c); return; }
+    u32 sz = typeSizeBytes(rt);
+    bool agg = sysvRetIsAddr(rt);
+
+    if (cl.wholeMemory)
+    {
+        /* sret: copy the object to the hidden dest ptr stashed
+         * from rdi at entry. Aggregates deref the address; vector
+         * values store their bytes directly. */
+        c->emit("\tmovq -"); c->emitI64((i64)c->sretPtrOff);
+        c->emit("(%rbp), %rdi\n");
+        if (rt->kind == IrTypeKind::Vector)
+        {
+            i32 vid = isVRegOperand(rv) ? vmapFind(&c->vmap, rv) : -1;
+            if (vid >= 0 && c->vregs[(usize)vid].klass == 1 &&
+                c->vregs[(usize)vid].phys >= 0)
+            {
+                emitVecMovMemPub(c, sz);
+                emitVecRegPub(c, (u8)c->vregs[(usize)vid].phys, sz);
+                c->emit(", (%rdi)\n");
+            }
+            else
+            {
+                simdLoadVecW(c, rv, regs::XMM15, sz);
+                emitVecMovMemPub(c, sz);
+                emitVecRegPub(c, regs::XMM15, sz); c->emit(", (%rdi)\n");
+            }
+        }
+        else
+        {
+            loadToReg(c, rv, regs::RSI, 64);
+            emitRepMovs(c, (u64)sz);
+        }
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+        return;
+    }
+
+    if (!agg && rt->kind != IrTypeKind::Vector)
+    {
+        /* scalar: INTEGER -> rax, SSE -> xmm0 (same as Pointer) */
+        if (rt->kind == IrTypeKind::Float || typeIsSse(rt))
+            loadToXmm(c, rv, regs::XMM0, rt->width <= 32 ? 32 : 64);
+        else if (sz <= 8)
+        {
+            u32 w = rt->kind == IrTypeKind::Int ? rt->width : 64;
+            loadToReg(c, rv, regs::RAX, w);
+        }
+        else
+            c->emit("\t# isel: wide scalar return unsupported\n");
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+        return;
+    }
+
+    if (rt->kind == IrTypeKind::Vector && sz <= 16)
+    {
+        /* vector return in xmm0 at full width */
+        u32 nb = sz;
+        i32 vid = isVRegOperand(rv) ? vmapFind(&c->vmap, rv) : -1;
+        if (vid >= 0 && c->vregs[(usize)vid].klass == 1 &&
+            c->vregs[(usize)vid].phys >= 0)
+            simdMoveRegRegPub(c, (u8)c->vregs[(usize)vid].phys, regs::XMM0, nb);
+        else
+            simdLoadVecW(c, rv, regs::XMM0, nb);
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+        return;
+    }
+
+    /* aggregate / wide vector: materialize return regs from the
+     * object bytes. Address types deref [rv+8k]; wide vectors stage
+     * their bytes through xmm15->stack scratch first. */
+    loadToReg(c, rv, regs::R10, 64);
+    /* for vector values rv is NOT an address — handled below by
+     * spilling bytes; for aggregates r10 = object address */
+    if (rt->kind == IrTypeKind::Vector)
+    {
+        /* store vector bytes to a carve slot, then read eightbytes
+         * from it — r10 currently holds garbage for vectors, so
+         * reload path differs: use the spill/stage area */
+        c->emit("\tsubq $64, %rsp\n");
+        i32 vid = isVRegOperand(rv) ? vmapFind(&c->vmap, rv) : -1;
+        if (vid >= 0 && c->vregs[(usize)vid].klass == 1)
+        {
+            if (c->vregs[(usize)vid].phys >= 0)
+            {
+                emitVecMovMemPub(c, sz);
+                emitVecRegPub(c, (u8)c->vregs[(usize)vid].phys, sz);
+                c->emit(", (%rsp)\n");
+            }
+            else
+            {
+                /* spilled: copy slot -> carve via xmm15 */
+                emitVecMovMemPub(c, sz);
+                c->emit("-"); c->emitI64((i64)spillOff(c, c->vregs[(usize)vid].slot));
+                c->emit("(%rbp), "); emitVecRegPub(c, regs::XMM15, sz); c->emitLine("");
+                emitVecMovMemPub(c, sz);
+                emitVecRegPub(c, regs::XMM15, sz); c->emit(", (%rsp)\n");
+            }
+        }
+        u32 gI = 0;
+        u32 xI = 0;
+        u32 e = 0;
+        while (e < cl.nEight && (gI < 2 || xI < 2))
+        {
+            AbiEightClass ec = cl.eight[e];
+            bool isInt = ec == AbiEightClass::Integer || ec == AbiEightClass::NoClass ||
+                         ec == AbiEightClass::Memory;
+            u32 bo = e * 8;
+            if (isInt)
+            {
+                if (gI < 2)
+                {
+                    c->emit("\tmovq "); c->emitI64((i64)bo); c->emit("(%rsp), ");
+                    c->emit(gI == 0 ? "%rax" : "%rdx"); c->emitLine("");
+                }
+                gI++; e++;
+            }
+            else
+            {
+                u32 wid = (e + 1 < cl.nEight && cl.eight[e+1] == AbiEightClass::SseUp) ? 16 : 8;
+                if (xI < 2)
+                {
+                    c->emit(wid <= 8 ? "\tmovsd " : "\tmovups ");
+                    c->emitI64((i64)bo); c->emit("(%rsp), ");
+                    emitXmmReg(c, (u8)xI); c->emitLine("");
+                }
+                xI++; e += wid / 8;
+            }
+        }
+        c->emit("\taddq $64, %rsp\n");
+        if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+        return;
+    }
+
+    /* aggregate: r10 = object address; walk classes */
+    {
+        u32 gI = 0;
+        u32 xI = 0;
+        u32 e = 0;
+        while (e < cl.nEight && (gI < 2 || xI < 2))
+        {
+            AbiEightClass ec = cl.eight[e];
+            bool isInt = ec == AbiEightClass::Integer || ec == AbiEightClass::NoClass ||
+                         ec == AbiEightClass::Memory;
+            u32 bo = e * 8;
+            if (isInt)
+            {
+                if (gI < 2)
+                {
+                    c->emit("\tmovq "); c->emitI64((i64)bo); c->emit("(%r10), ");
+                    c->emit(gI == 0 ? "%rax" : "%rdx"); c->emitLine("");
+                }
+                gI++; e++;
+            }
+            else
+            {
+                u32 wid = (e + 1 < cl.nEight && cl.eight[e+1] == AbiEightClass::SseUp) ? 16 : 8;
+                if (xI < 2)
+                {
+                    c->emit(wid <= 8 ? "\tmovsd " : "\tmovups ");
+                    c->emitI64((i64)bo); c->emit("(%r10), ");
+                    emitXmmReg(c, (u8)xI); c->emitLine("");
+                }
+                xI++; e += wid / 8;
+            }
+        }
+    }
+    if (cl.eight != null) dealloc<AbiEightClass>(cl.eight);
+}
+
+/* aggregate kinds are addresses under both ABIs */
+bool sysvRetIsAddr(IrType* t)
+{
+    return t != null &&
+        (t->kind == IrTypeKind::Struct ||
+         t->kind == IrTypeKind::Array ||
+         t->kind == IrTypeKind::Union);
+}
+
 pub void iselRet(EmitCtx* c, IrInst* inst)
 {
     IrValue* rv = inst->nops > 0 ? inst->ops[0] : null;
     IrType* rt = c->func->retType;
+    if (rv != null && rt != null && rt->kind != IrTypeKind::Void &&
+        muvmAbiForFunc(c->func) == AbiKind::SysV_X86_64)
+    {
+        iselRetSysV(c, inst, rv, rt);
+        emitEpilogue(c);
+        return;
+    }
     if (rv != null && rt != null && rt->kind != IrTypeKind::Void)
     {
         u32 sz = typeSizeBytes(rt);
