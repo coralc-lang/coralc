@@ -9,15 +9,14 @@ readcfg:                                # @readcfg
 	.cfi_startproc
 # %bb.0:
 .LBB21_22:
-	movups	cfg(%rip), %xmm0
-	movq	%xmm0, %rdi
-	pshufd	$0x4E, %xmm0, %xmm15
-	movq	%xmm15, %rsi
-	movl	cfg+16(%rip), %r8d
-	movl	cfg+32(%rip), %r9d
-	addq	%rdi, %rsi
-	addq	%rsi, %r9
-	leaq	(%r8,%r9,1), %rax
+	movq	cfg(%rip), %rdi
+	movq	cfg+8(%rip), %r8
+	movl	cfg+16(%rip), %r9d
+	movl	cfg+32(%rip), %eax
+	movl	%eax, %esi
+	leaq	(%rdi,%r8,1), %rax
+	leaq	(%rsi,%rax,1), %rdi
+	leaq	(%r9,%rdi,1), %rax
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end21:
@@ -34,48 +33,58 @@ main:                                   # @main
 	.cfi_startproc
 	pushq	%rbx
 	.cfi_offset %rbx, -8
-	.cfi_def_cfa_offset 16
+	pushq	%r12
+	.cfi_offset %r12, -16
+	.cfi_def_cfa_offset 24
 # %bb.0:
 .LBB38_39:
 	movq	$77, u(%rip)
-	movsd	u(%rip), %xmm0
-	movq	$9094988921128908188, %r10
-	movq	%r10, %xmm15
-	ucomisd	%xmm15, %xmm0
+	movsd	u(%rip), %xmm7
+	.pushsection	.rodata
+.Lfp38_0:
+	.quad 9094988921128908188
+	.popsection
+	movsd	.Lfp38_0(%rip), %xmm15
+	ucomisd	%xmm15, %xmm7
 	setb	%dil
 	setnp	%r10b
 	andb	%r10b, %dil
 	movzbl	%dil, %edi
-	movzbl	msg(%rip), %esi
-	movzbl	msg+1(%rip), %r8d
-	movzbl	msg+2(%rip), %r9d
-	movzbl	msg+3(%rip), %eax
-	movl	%esi, %ecx
-	movzbl	%cl, %ecx
+	movl	%edi, %esi
+	movzbl	msg(%rip), %edi
+	movzbl	msg+1(%rip), %r9d
+	movzbl	msg+2(%rip), %eax
+	movzbl	msg+3(%rip), %ecx
+	movl	%edi, %r8d
 	movzbl	%r8b, %r8d
+	movl	%r9d, %edi
+	movzbl	%dil, %edi
+	movl	%eax, %r9d
 	movzbl	%r9b, %r9d
-	movl	%eax, %esi
-	movzbl	%sil, %esi
-	addl	%r8d, %ecx
-	addl	%ecx, %r9d
-	addl	%r9d, %esi
+	movl	%ecx, %eax
+	movzbl	%al, %eax
+	leal	(%r8,%rdi,1), %ecx
+	leal	(%r9,%rcx,1), %edi
+	leal	(%rax,%rdi,1), %r8d
 	movq	$9, counter(%rip)
-	movl	color(%rip), %r8d
-	movq	arr+24(%rip), %r9
-	movups	cfg(%rip), %xmm0
-	movq	%xmm0, %rax
-	pshufd	$0x4E, %xmm0, %xmm15
-	movq	%xmm15, %rcx
-	movl	cfg+16(%rip), %edx
-	movl	cfg+32(%rip), %ebx
-	addq	%rax, %rcx
-	addq	%rcx, %rbx
-	leaq	(%rdx,%rbx,1), %rax
-	addl	$9, %r8d
-	addl	%r8d, %r9d
-	addl	%r9d, %edi
-	addl	%edi, %esi
-	addl	%esi, %eax
+	movl	color(%rip), %edi
+	movq	arr+24(%rip), %rax
+	movq	cfg(%rip), %r9
+	movq	cfg+8(%rip), %rdx
+	movl	cfg+16(%rip), %ebx
+	movl	cfg+32(%rip), %r12d
+	movl	%r12d, %ecx
+	leaq	(%r9,%rdx,1), %r12
+	movq	%rcx, %r9
+	addq	%r12, %r9
+	leaq	(%rbx,%r9,1), %rcx
+	leal	9(%rdi), %r9d
+	leal	(%rax,%r9,1), %edi
+	leal	(%rsi,%rdi,1), %r9d
+	leal	(%r8,%r9,1), %edi
+	leal	(%rcx,%rdi,1), %eax
+	popq	%r12
+	.cfi_restore %r12
 	popq	%rbx
 	.cfi_restore %rbx
 	.cfi_def_cfa %rsp, 8

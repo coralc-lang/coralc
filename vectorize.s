@@ -16,7 +16,7 @@ main:                                   # @main
 	movb	$0, %al
 	call	printf@PLT
 	movl	%eax, %esi
-	addq	$8, %rspz
+	addq	$8, %rsp
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end2:

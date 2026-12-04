@@ -9,8 +9,8 @@ set -u
 cd "$(dirname "$0")"
 CORALC="${CORALC:-coralc}"
 PASS="${PASS:?set PASS=<pipeline name, e.g. dse>}"
-CASES="${CASES:-cases_$PASS}"
-EXPECTED="${EXPECTED:-expected_$PASS}"
+CASES="${CASES:-cases/cases_$PASS}"
+EXPECTED="${EXPECTED:-expected/expected_$PASS}"
 TMP=/tmp/opencode/muvm-pass
 TIMEOUT="${TIMEOUT:-15}"
 mkdir -p "$TMP" "$EXPECTED"

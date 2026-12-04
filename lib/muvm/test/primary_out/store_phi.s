@@ -13,21 +13,20 @@ main:                                   # @main
 	movq	%rsp, %rbp
 	.cfi_def_cfa_register %rbp
 	subq	$32, %rsp
-	movq	%rdi, %r8
 # %bb.0:
 .LBB1_3:
-	leaq	-16(%rbp), %rdi
-	leaq	-32(%rbp), %rsi
-	testq	%r8, %r8
+	leaq	-16(%rbp), %rsi
+	leaq	-32(%rbp), %r8
+	testq	%rdi, %rdi
 	jne	.LBB1_5
-	movq	%rdi, %r8
+	movq	%rsi, %rdi
 	jmp	.LBB1_6
 # %bb.1:
 .LBB1_5:
-	movq	%rsi, %r8
+	movq	%r8, %rdi
 # %bb.2:
 .LBB1_6:
-	movq	$77, (%r8)
+	movq	$77, (%rdi)
 	movl	$77, %eax
 	movq	%rbp, %rsp
 	popq	%rbp

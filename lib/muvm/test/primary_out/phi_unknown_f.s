@@ -29,7 +29,7 @@ mkptr:
 # ========================================================
 # Function: @main
 # ABI: SystemV (Linux/Unix)
-# Attributes: [ ]
+# Attributes: [ leaf ]
 # Stack Frame: 336 bytes
 #   arg[0] -> -8(%rbp)
 # ========================================================
@@ -44,31 +44,31 @@ main:
 .Lmain_BB7:
     leaq -16(%rbp), %rax
     movq %rax, -24(%rbp)
-    call mkptr
-    movq %rax, -32(%rbp)
+    leaq -32(%rbp), %rax
+    movq %rax, -40(%rbp)
     movq -8(%rbp), %rax
     movabsq $0, %rcx
     cmpq %rcx, %rax
     sete %al
     movzbq %al, %rax
-    movq %rax, -40(%rbp)
-    movq -24(%rbp), %rax
     movq %rax, -48(%rbp)
-    movq -40(%rbp), %rax
+    movq -24(%rbp), %rax
+    movq %rax, -56(%rbp)
+    movq -48(%rbp), %rax
     testq %rax, %rax
     jne .Lmain_BB10
     jmp .Lmain_BB9
 .Lmain_BB9:
-    movq -32(%rbp), %rax
-    movq %rax, -48(%rbp)
+    movq -40(%rbp), %rax
+    movq %rax, -56(%rbp)
     jmp .Lmain_BB10
 .Lmain_BB10:
-    movq -48(%rbp), %rax
-    movq (%rax), %rcx
-    movq %rcx, -56(%rbp)
     movq -56(%rbp), %rax
-    movq %rax, -64(%rbp)
+    movq (%rax), %rcx
+    movq %rcx, -64(%rbp)
     movq -64(%rbp), %rax
+    movq %rax, -72(%rbp)
+    movq -72(%rbp), %rax
     jmp .Lmain_epilogue
 .Lmain_epilogue:
     movq %rbp, %rsp

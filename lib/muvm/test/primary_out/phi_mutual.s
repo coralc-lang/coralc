@@ -16,18 +16,23 @@ main:                                   # @main
 # %bb.0:
 .LBB1_3:
 	leaq	-16(%rbp), %rsi
-	movq	%r9, %r10
-	movq	%rsi, %r9
+	movq	%r8, %r10
+	movq	%rsi, %r8
 	movq	%rsi, %r11
-	# phi cycle overflow
+	subq	$16, %rsp
+	movq	%rax, 0(%rsp)
+	movq	%r10, %rax
+	movq	%r11, %rax
+	movq	0(%rsp), %r8
+	addq	$16, %rsp
 # %bb.1:
 .LBB1_6:
 	cmpq	$10, %rdi
 	jl	.LBB1_6
 # %bb.2:
 .LBB1_7:
-	movq	(%rax), %rdi
-	movl	%edi, %eax
+	movq	(%rax), %rcx
+	movl	%ecx, %eax
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp

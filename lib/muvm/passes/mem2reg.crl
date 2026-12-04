@@ -14,11 +14,16 @@
 // After renaming, the alloca and every store to it are detached. No
 // user ever observes a half-rewritten state — all uses are RAU'd before
 // any detach.
+//
+// Perf: the dominator tree, reachability, dominance frontiers (as a
+// bitset plus per-block successor lists) and all block-index maps are
+// computed ONCE per function and shared by every alloca promotion —
+// previously each alloca rebuilt the whole tree and an n^2 byte DF.
 
 import muvm::passes::common { gVerbose };
 import muvm::irOps { IrOpcode, irOpcodeStr };
 import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind };
-import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeIdom, irDomtreeBlockIndex, irDomtreeChildCount, irDomtreeChild };
+import muvm::domtree { IrDomTree, irDomtreeNew, irDomtreeFree, irDomtreeBlockIndex };
 import std::mman { alloc, dealloc, copy };
 import std::ios { eprintln };
 
@@ -27,6 +32,36 @@ struct Frame
     u32 idx;
     u32 topBefore;
     bool afterChildren;
+}
+
+/* per-function shared analysis for promoteAlloca — built once in run()
+ * after the legality pre-filter passes. All indices are func->blocks
+ * positions, which equal the domtree's block indices (dt->blocks is a
+ * verbatim copy of func->blocks). */
+struct M2rInfo
+{
+    IrDomTree* dt;
+    u32 n;
+    u32 dfw;              // words per DF row: (n + 63) >> 6
+    bool* reach;          // n: block is in the dominator tree
+    u32* idomIdx;         // n: immediate dominator index (0xFFFFFFFF = none)
+    u64* df;              // n * dfw bits: df[b] = dominance frontier of b
+    u32* dfOff;           // n + 1: offsets into dfList
+    u32* dfList;          // flat DF member lists (reachable y only)
+    u32* predOff;         // n + 1
+    u32* predIdx;         // flat pred func-indices
+    u32* succOff;         // n + 1
+    u32* succIdx;         // flat succ func-indices (0xFFFFFFFF filtered later)
+    u32* childOff;        // n + 1: == dt->kidsStart
+    u32* childIdx;        // flat child func-indices, DFS order per block
+}
+
+u32 m2rBlockIdx(IrDomTree* dt, IrBlock* bb)
+{
+    // domtree index == func->blocks position; the tree's hash resolves
+    // the pointer. Kept as a call so unreachable/foreign blocks still
+    // map correctly.
+    return irDomtreeBlockIndex(dt, bb);
 }
 
 pub struct Mem2RegPass
@@ -40,43 +75,6 @@ pub struct Mem2RegPass
         };
     }
 
-    
-    u32 idomIndex(IrFunc* func, IrDomTree* dt, u32 i)
-    {
-        IrBlock* idom = irDomtreeIdom(dt, func->blocks[i]);
-        if (idom == null) return 0xFFFFFFFF;
-        u32 idx = irDomtreeBlockIndex(dt, idom);
-        return idx;
-    }
-
-    
-    // dominance frontiers: df[x * n + y] == true iff y is in DF(x)
-    
-    void computeDF(IrFunc* func, IrDomTree* dt, bool* df)
-    {
-        u32 n = func->nblocks;
-        for (u32 bi = 0; bi < n; bi++)
-        {
-            IrBlock* b = func->blocks[bi];
-            if (b == null || b->npreds < 2) continue;
-            u32 idomIdx = self.idomIndex(func, dt, bi);
-            if (idomIdx == 0xFFFFFFFF) continue; // unreachable join
-            for (u32 pi = 0; pi < b->npreds; pi++)
-            {
-                u32 runner = irDomtreeBlockIndex(dt, b->preds[pi]);
-                if (runner == 0xFFFFFFFF) continue;
-                while (runner != idomIdx && runner != 0 && runner != 0xFFFFFFFF)
-                {
-                    df[runner * n + bi] = true;
-                    u32 rIdx = self.idomIndex(func, dt, runner);
-                    if (rIdx == runner) break;
-                    runner = rIdx;
-                }
-            }
-        }
-    }
-
-    
     bool allocaPromotionOk(IrInst* alloca, IrType** elemOut)
     {
         IrType* elem = null;
@@ -109,19 +107,164 @@ pub struct Mem2RegPass
         return true;
     }
 
-    
-    bool promoteAlloca(IrFunc* func, IrInst* alloca)
+    /* dominance frontiers into a bitset: df[b*dfw + y/64] bit y/64.
+     * Standard iterative algorithm over the CFG. */
+    void computeDF(M2rInfo* fi, IrFunc* func)
     {
-        if (gVerbose)
+        u32 n = fi->n;
+        u32 dfw = fi->dfw;
+        for (u32 bi = 0; bi < n; bi++)
         {
-            eprintln("mem2reg: promote begin alloca={} nusers={}", alloca->base.id, alloca->base.nusers);
-            for (u32 i = 0; i < alloca->base.nusers; i++)
+            IrBlock* b = func->blocks[bi];
+            if (b == null || b->npreds < 2) continue;
+            u32 idomIdx = fi->idomIdx[bi];
+            if (idomIdx == 0xFFFFFFFF || idomIdx >= n) continue; // unreachable join
+            u32 pbase = fi->predOff[bi];
+            for (u32 pi = 0; pi < b->npreds; pi++)
             {
-                IrInst* u = alloca->base.users[i];
-                if (u == null) eprintln("  user[{}] = null", i);
-                else eprintln("  user[{}] id={} op={}", i, u->base.id, irOpcodeStr(u->opcode));
+                u32 runner = fi->predIdx[pbase + pi];
+                if (runner == 0xFFFFFFFF || runner >= n) continue;
+                u32 guard = 0;
+                while (runner != idomIdx && runner != 0 && runner != 0xFFFFFFFF && guard <= n)
+                {
+                    fi->df[runner * dfw + (bi >> 6)] |= ((u64)1) << (u64)(bi & 63);
+                    u32 rIdx = fi->idomIdx[runner];
+                    if (rIdx == runner || rIdx == 0xFFFFFFFF || rIdx >= n) break;
+                    runner = rIdx;
+                    guard++;
+                }
             }
         }
+    }
+
+    /* build the shared per-function analysis. Returns null on failure. */
+    M2rInfo* buildInfo(IrFunc* func)
+    {
+        IrDomTree* dt = irDomtreeNew(func);
+        if (dt == null) return null;
+        u32 n = func->nblocks;
+        M2rInfo* fi = alloc<M2rInfo>((usize)1);
+        fi->dt = dt;
+        fi->n = n;
+        fi->dfw = (n + 63) >> 6;
+        fi->reach = alloc<bool>((usize)(n > 0 ? n : 1));
+        fi->idomIdx = alloc<u32>((usize)(n > 0 ? n : 1));
+        fi->df = alloc<u64>((usize)(n * fi->dfw > 0 ? n * fi->dfw : 1));
+        for (usize i = 0; i < (usize)(n * fi->dfw); i++) fi->df[i] = 0;
+        for (u32 i = 0; i < n; i++)
+        {
+            /* idom[i] == 0xFFFFFFFF marks unreachable; entry's idom is
+             * itself (0), which is non-null and reachable */
+            u32 im1 = dt->idom[i];
+            fi->idomIdx[i] = (im1 < dt->nblocks) ? im1 : 0xFFFFFFFF;
+            fi->reach[i] = func->blocks[i] != null && fi->idomIdx[i] != 0xFFFFFFFF;
+        }
+        fi->childOff = dt->kidsStart;
+
+        /* flat pred/succ/child index lists — resolves each CFG edge's
+         * block pointer to its func->blocks index exactly once */
+        u32 totalEdges = 0;
+        for (u32 i = 0; i < n; i++)
+        {
+            IrBlock* bb = func->blocks[i];
+            if (bb == null) continue;
+            totalEdges += bb->npreds + bb->nsuccs;
+        }
+        fi->predOff = alloc<u32>((usize)(n + 1));
+        fi->succOff = alloc<u32>((usize)(n + 1));
+        fi->predIdx = alloc<u32>((usize)(totalEdges > 0 ? totalEdges : 1));
+        fi->succIdx = alloc<u32>((usize)(totalEdges > 0 ? totalEdges : 1));
+        fi->predOff[0] = 0; fi->succOff[0] = 0;
+        u32 po = 0;
+        u32 so = 0;
+        for (u32 i = 0; i < n; i++)
+        {
+            IrBlock* bb = func->blocks[i];
+            u32 np = bb != null ? bb->npreds : 0;
+            u32 ns = bb != null ? bb->nsuccs : 0;
+            for (u32 j = 0; j < np; j++)
+                fi->predIdx[po++] = m2rBlockIdx(dt, bb->preds[j]);
+            for (u32 j = 0; j < ns; j++)
+                fi->succIdx[so++] = m2rBlockIdx(dt, bb->succs[j]);
+            fi->predOff[i + 1] = po;
+            fi->succOff[i + 1] = so;
+        }
+        /* children: dt->kids[] holds IrBlock* in DFS order; kidsStart
+         * gives each block's slice. Resolve each once. */
+        u32 nk = dt->nkids;
+        fi->childIdx = alloc<u32>((usize)(nk > 0 ? nk : 1));
+        for (u32 k = 0; k < nk; k++)
+            fi->childIdx[k] = m2rBlockIdx(dt, dt->kids[k]);
+
+        self.computeDF(fi, func);
+
+        /* DF successor lists: count reachable members per row, prefix,
+         * fill — turns the per-alloca placement scan from O(n) per
+         * worklist pop into O(|DF(b)|) */
+        fi->dfOff = alloc<u32>((usize)(n + 1));
+        fi->dfOff[0] = 0;
+        for (u32 b = 0; b < n; b++)
+        {
+            u32 cnt = 0;
+            for (u32 y = 0; y < n; y++)
+            {
+                if (!fi->reach[y]) continue;
+                if ((fi->df[b * fi->dfw + (y >> 6)] >> (u64)(y & 63)) & (u64)1) cnt++;
+            }
+            fi->dfOff[b + 1] = fi->dfOff[b] + cnt;
+        }
+        u32 ndf = fi->dfOff[n];
+        fi->dfList = alloc<u32>((usize)(ndf > 0 ? ndf : 1));
+        for (u32 b = 0; b < n; b++)
+        {
+            u32 w = fi->dfOff[b];
+            for (u32 y = 0; y < n; y++)
+            {
+                if (!fi->reach[y]) continue;
+                if ((fi->df[b * fi->dfw + (y >> 6)] >> (u64)(y & 63)) & (u64)1)
+                    fi->dfList[w++] = y;
+            }
+        }
+        return fi;
+    }
+
+    void freeInfo(M2rInfo* fi)
+    {
+        if (fi == null) return;
+        irDomtreeFree(fi->dt);
+        dealloc<bool>(fi->reach);
+        dealloc<u32>(fi->idomIdx);
+        dealloc<u64>(fi->df);
+        dealloc<u32>(fi->dfOff);
+        dealloc<u32>(fi->dfList);
+        dealloc<u32>(fi->predOff);
+        dealloc<u32>(fi->predIdx);
+        dealloc<u32>(fi->succOff);
+        dealloc<u32>(fi->succIdx);
+        dealloc<u32>(fi->childIdx);
+        dealloc<M2rInfo>(fi);
+    }
+
+    /* store blocks for THIS alloca, found through its user list —
+     * O(nusers) instead of scanning every instruction in the function */
+    void storeBlocks(IrFunc* func, M2rInfo* fi, IrInst* alloca,
+                     bool* isStoreBlock, u32* totalStores)
+    {
+        for (u32 i = 0; i < alloca->base.nusers; i++)
+        {
+            IrInst* u = alloca->base.users[i];
+            if (u == null || u->opcode != IrOpcode::Store ||
+                u->ops[1] != &alloca->base || u->parent == null) continue;
+            u32 pi = m2rBlockIdx(fi->dt, u->parent);
+            if (pi == 0xFFFFFFFF || pi >= fi->n || !fi->reach[pi]) continue;
+            isStoreBlock[pi] = true;
+            (*totalStores) = (*totalStores) + 1;
+        }
+        (void)func;
+    }
+
+    bool promoteAlloca(IrFunc* func, M2rInfo* fi, IrInst* alloca)
+    {
         IrType* elemTy = null;
         if (!self.allocaPromotionOk(alloca, &elemTy)) return false;
         if (alloca->base.nusers == 0)
@@ -131,34 +274,16 @@ pub struct Mem2RegPass
         }
         if (elemTy == null) return false;
 
-        IrDomTree* dt = irDomtreeNew(func);
-        if (dt == null) return false;
-        // reachable[]: irDomtreeBlockIndex returns a valid index for
-        // unreachable blocks too (every func->blocks entry is hashed),
-        // so reachability must be tested via the idom — unreachable
-        // blocks have none; the entry's idom is itself (non-null).
-        u32 n = func->nblocks;
-        bool* reach = alloc<bool>((usize)n);
-        for (u32 i = 0; i < n; i++)
-            reach[i] = func->blocks[i] != null &&
-                irDomtreeIdom(dt, func->blocks[i]) != null;
+        u32 n = fi->n;
         // reject allocas with uses outside the reachable subgraph —
         // DF and the renaming walk only cover reachable blocks
-        bool allInTree = true;
         for (u32 i = 0; i < alloca->base.nusers; i++) {
             IrInst* u = alloca->base.users[i];
             IrBlock* pb = u != null ? u->parent : null;
-            u32 pidx = pb != null ? irDomtreeBlockIndex(dt, pb) : 0xFFFFFFFF;
-            if (pidx == 0xFFFFFFFF || !reach[pidx])
-            {
-                allInTree = false;
-                break;
-            }
+            u32 pidx = pb != null ? m2rBlockIdx(fi->dt, pb) : 0xFFFFFFFF;
+            if (pidx == 0xFFFFFFFF || pidx >= n || !fi->reach[pidx])
+                return false;
         }
-        if (!allInTree) { irDomtreeFree(dt); dealloc<bool>(reach); return false; }
-        bool* df = alloc<bool>((usize)(n * n ? n * n : 1));
-        for (u32 i = 0; i < n * n; i++) df[i] = false;
-        self.computeDF(func, dt, df);
 
         // store-block flags + phi placement. Only reachable blocks may
         // seed or receive phis — unreachable store blocks would place
@@ -167,22 +292,7 @@ pub struct Mem2RegPass
         bool* isStoreBlock = alloc<bool>((usize)n);
         u32 totalStores = 0;
         for (u32 i = 0; i < n; i++) { hasPhi[i] = false; isStoreBlock[i] = false; }
-        for (u32 i = 0; i < n; i++)
-        {
-            if (!reach[i]) continue;
-            IrBlock* bb = func->blocks[i];
-            if (bb == null) continue;
-            for (u32 ii = 0; ii < bb->ninsts; ii++)
-            {
-                IrInst* inst = bb->insts[ii];
-                if (inst != null && inst->opcode == IrOpcode::Store &&
-                    inst->ops[1] == &alloca->base)
-                {
-                    isStoreBlock[i] = true;
-                    totalStores++;
-                }
-            }
-        }
+        self.storeBlocks(func, fi, alloca, isStoreBlock, &totalStores);
         u32* work = alloc<u32>((usize)n);
         u32 nw = 0;
         IrInst** phiOf = alloc<IrInst*>((usize)n);
@@ -194,9 +304,11 @@ pub struct Mem2RegPass
         while (nw > 0)
         {
             u32 b = work[--nw];
-            for (u32 y = 0; y < n; y++)
+            u32 db = fi->dfOff[b];
+            u32 de = fi->dfOff[b + 1];
+            for (u32 di = db; di < de; di++)
             {
-                if (!df[b * n + y] || !reach[y]) continue;
+                u32 y = fi->dfList[di];
                 if (hasPhi[y]) continue;
                 hasPhi[y] = true;
                 IrBlock* yb = func->blocks[y];
@@ -221,9 +333,6 @@ pub struct Mem2RegPass
                     if (phi->ops[j] != null) phi->ops[j]->removeUser(phi);
                     phi->ops[j] = null;
                 }
-                // register users once with real values? createInst handles
-                // opsCopy with nulls — reuse: do explicit user wiring below
-                // as operands are filled. We fill in renaming; addUser then.
                 phiOf[y] = phi;
                 if (!isStoreBlock[y]) work[nw++] = y;
             }
@@ -241,8 +350,6 @@ pub struct Mem2RegPass
         IrValue** stack = alloc<IrValue*>((usize)stackCap);
         u32 stackTop = 0;
         IrValue* zeroV = self.ctx->constInt(elemTy, 0);
-
-        // children walk consumes the tree's packed children lists directly
 
         frames[frameCount] = Frame { .idx = 0, .topBefore = 0, .afterChildren = false };
         frameCount++;
@@ -285,10 +392,12 @@ pub struct Mem2RegPass
                     }
                 }
                 // fill successor phis with (top, bb)
-                for (u32 sj = 0; sj < bb->nsuccs; sj++)
+                u32 sb = fi->succOff[f.idx];
+                u32 se = fi->succOff[f.idx + 1];
+                for (u32 sj = sb; sj < se; sj++)
                 {
-                    u32 succIdx = irDomtreeBlockIndex(dt, bb->succs[sj]);
-                    if (succIdx == 0xFFFFFFFF) continue;
+                    u32 succIdx = fi->succIdx[sj];
+                    if (succIdx == 0xFFFFFFFF || succIdx >= n) continue;
                     IrInst* phi = phiOf[succIdx];
                     if (phi == null) continue;
                     for (u32 j = 0; j < phi->nops; j += 2)
@@ -305,12 +414,12 @@ pub struct Mem2RegPass
                     }
                 }
                 // children, reverse so they pop in order
-                u32 childCount = irDomtreeChildCount(dt, bb);
-                for (u32 ci = childCount; ci > 0; ci = ci - 1)
+                u32 cb = fi->childOff[f.idx];
+                u32 ce = fi->childOff[f.idx + 1];
+                for (u32 ci = ce; ci > cb; ci = ci - 1)
                 {
-                    IrBlock* child = irDomtreeChild(dt, bb, ci - 1);
-                    u32 childIdx = irDomtreeBlockIndex(dt, child);
-                    if (childIdx == 0xFFFFFFFF) continue;
+                    u32 childIdx = fi->childIdx[ci - 1];
+                    if (childIdx == 0xFFFFFFFF || childIdx >= n) continue;
                     frames[frameCount] = Frame { .idx = childIdx, .topBefore = 0, .afterChildren = false };
                     frameCount++;
                 }
@@ -322,7 +431,6 @@ pub struct Mem2RegPass
             }
         }
 
-        if (gVerbose) eprintln("mem2reg: renaming done, filling dead-pred phi slots");
         /* a reachable join can have unreachable preds (dead block brs
          * into the live join). The phi was sized for ALL preds but the
          * walk only fills reachable ones — backfill the dead edges.
@@ -376,9 +484,6 @@ pub struct Mem2RegPass
         dealloc<u32>(work);
         dealloc<bool>(isStoreBlock);
         dealloc<bool>(hasPhi);
-        dealloc<bool>(df);
-        dealloc<bool>(reach);
-        irDomtreeFree(dt);
         return true;
     }
 
@@ -411,8 +516,50 @@ pub struct Mem2RegPass
                 }
             }
         }
+        if (nallocas == 0)
+        {
+            dealloc<IrInst*>(allocas);
+            return false;
+        }
+
+        /* legality pre-filter: detach dead allocas outright and drop
+         * anything that can never promote BEFORE paying for the shared
+         * dominator-tree/DF build — most functions have no promotable
+         * alloca at all. */
+        u32 ncand = 0;
         for (u32 i = 0; i < nallocas; i++)
-            if (self.promoteAlloca(func, allocas[i])) changed = true;
+        {
+            IrInst* a = allocas[i];
+            IrType* et = null;
+            if (a->base.nusers == 0)
+            {
+                a->detach();
+                changed = true;
+                allocas[i] = null;
+                continue;
+            }
+            if (!self.allocaPromotionOk(a, &et) || et == null)
+            {
+                allocas[i] = null;
+                continue;
+            }
+            allocas[ncand++] = a;
+        }
+        if (ncand == 0)
+        {
+            dealloc<IrInst*>(allocas);
+            return changed;
+        }
+
+        M2rInfo* fi = self.buildInfo(func);
+        if (fi == null)
+        {
+            dealloc<IrInst*>(allocas);
+            return changed;
+        }
+        for (u32 i = 0; i < ncand; i++)
+            if (self.promoteAlloca(func, fi, allocas[i])) changed = true;
+        self.freeInfo(fi);
         dealloc<IrInst*>(allocas);
         return changed;
     }

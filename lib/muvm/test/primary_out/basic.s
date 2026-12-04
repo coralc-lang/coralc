@@ -18,10 +18,10 @@ main:                                   # @main
 	leaq	-16(%rbp), %rdi
 	movq	$1, -16(%rbp)
 	movq	$2, -15(%rbp)
-	movq	-16(%rbp), %rdi
-	leaq	3(%rdi), %rsi
-	addq	%rsi, %rdi
-	movl	%edi, %eax
+	movq	-16(%rbp), %rsi
+	leaq	3(%rsi), %rdi
+	leaq	(%rsi,%rdi,1), %r8
+	movl	%r8d, %eax
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp

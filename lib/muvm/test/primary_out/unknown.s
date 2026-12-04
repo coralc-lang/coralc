@@ -15,11 +15,11 @@ main:                                   # @main
 	subq	$32, %rsp
 # %bb.0:
 .LBB1_3:
-	leaq	-16(%rbp), %rdi
-	leaq	-32(%rbp), %rsi
-	movq	%rsi, -16(%rbp)
-	movq	(%rsi), %rdi
-	movl	%edi, %eax
+	leaq	-16(%rbp), %rsi
+	leaq	-32(%rbp), %rdi
+	movq	%rdi, -16(%rbp)
+	movq	(%rdi), %rsi
+	movl	%esi, %eax
 	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp

@@ -51,7 +51,7 @@ u:
 # Function: @readcfg
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ leaf ]
-# Stack Frame: 384 bytes
+# Stack Frame: 352 bytes
 # ========================================================
     .text
 .globl readcfg
@@ -59,53 +59,45 @@ u:
 readcfg:
     pushq %rbp
     movq %rsp, %rbp
-    subq $384, %rsp
+    subq $352, %rsp
 .Lreadcfg_BB22:
     leaq cfg(%rip), %rax
-    movq %rax, %rdx
-    movq (%rdx), %rcx
-    movq %rcx, -16(%rbp)
-    leaq 8(%rax), %rdx
-    movq (%rdx), %rcx
+    movq (%rax), %rcx
     movq %rcx, -8(%rbp)
-    movq -16(%rbp), %rax
-    movq %rax, -24(%rbp)
-    movq -8(%rbp), %rax
-    movq %rax, -32(%rbp)
     leaq cfg(%rip), %rax
     addq $8, %rax
-    movq %rax, -40(%rbp)
-    movq -40(%rbp), %rax
-    addq $8, %rax
+    movq %rax, -16(%rbp)
+    movq -16(%rbp), %rax
+    movq (%rax), %rcx
+    movq %rcx, -24(%rbp)
+    leaq cfg(%rip), %rax
+    addq $16, %rax
+    movq %rax, -32(%rbp)
+    movq -32(%rbp), %rax
+    movl (%rax), %ecx
+    movq %rcx, -40(%rbp)
+    leaq cfg(%rip), %rax
+    addq $32, %rax
     movq %rax, -48(%rbp)
     movq -48(%rbp), %rax
     movl (%rax), %ecx
     movq %rcx, -56(%rbp)
-    leaq cfg(%rip), %rax
-    addq $24, %rax
-    movq %rax, -64(%rbp)
-    movq -64(%rbp), %rax
-    addq $8, %rax
-    movq %rax, -72(%rbp)
-    movq -72(%rbp), %rax
-    movl (%rax), %ecx
-    movq %rcx, -80(%rbp)
-    movq -80(%rbp), %rax
+    movq -56(%rbp), %rax
     movl %eax, %eax
-    movq %rax, -88(%rbp)
-    movq -32(%rbp), %rax
+    movq %rax, -64(%rbp)
+    movq -8(%rbp), %rax
     movq -24(%rbp), %rcx
     addq %rcx, %rax
-    movq %rax, -96(%rbp)
+    movq %rax, -72(%rbp)
+    movq -64(%rbp), %rax
+    movq -72(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -80(%rbp)
+    movq -40(%rbp), %rax
+    movq -80(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -88(%rbp)
     movq -88(%rbp), %rax
-    movq -96(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -104(%rbp)
-    movq -56(%rbp), %rax
-    movq -104(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -112(%rbp)
-    movq -112(%rbp), %rax
     jmp .Lreadcfg_epilogue
 .Lreadcfg_epilogue:
     movq %rbp, %rsp
@@ -116,7 +108,7 @@ readcfg:
 # Function: @main
 # ABI: SystemV (Linux/Unix)
 # Attributes: [ leaf ]
-# Stack Frame: 608 bytes
+# Stack Frame: 576 bytes
 # ========================================================
     .text
 .globl main
@@ -124,7 +116,7 @@ readcfg:
 main:
     pushq %rbp
     movq %rsp, %rbp
-    subq $608, %rsp
+    subq $576, %rsp
 .Lmain_BB39:
     movabsq $77, %rax
     leaq u(%rip), %rcx
@@ -207,72 +199,64 @@ main:
     movq -168(%rbp), %rax
     movq %rax, -176(%rbp)
     leaq cfg(%rip), %rax
-    movq %rax, %rdx
-    movq (%rdx), %rcx
-    movq %rcx, -192(%rbp)
-    leaq 8(%rax), %rdx
-    movq (%rdx), %rcx
+    movq (%rax), %rcx
     movq %rcx, -184(%rbp)
-    movq -192(%rbp), %rax
-    movq %rax, -200(%rbp)
-    movq -184(%rbp), %rax
-    movq %rax, -208(%rbp)
     leaq cfg(%rip), %rax
     addq $8, %rax
-    movq %rax, -216(%rbp)
-    movq -216(%rbp), %rax
-    addq $8, %rax
+    movq %rax, -192(%rbp)
+    movq -192(%rbp), %rax
+    movq (%rax), %rcx
+    movq %rcx, -200(%rbp)
+    leaq cfg(%rip), %rax
+    addq $16, %rax
+    movq %rax, -208(%rbp)
+    movq -208(%rbp), %rax
+    movl (%rax), %ecx
+    movq %rcx, -216(%rbp)
+    leaq cfg(%rip), %rax
+    addq $32, %rax
     movq %rax, -224(%rbp)
     movq -224(%rbp), %rax
     movl (%rax), %ecx
     movq %rcx, -232(%rbp)
-    leaq cfg(%rip), %rax
-    addq $24, %rax
-    movq %rax, -240(%rbp)
-    movq -240(%rbp), %rax
-    addq $8, %rax
-    movq %rax, -248(%rbp)
-    movq -248(%rbp), %rax
-    movl (%rax), %ecx
-    movq %rcx, -256(%rbp)
-    movq -256(%rbp), %rax
+    movq -232(%rbp), %rax
     movl %eax, %eax
-    movq %rax, -264(%rbp)
-    movq -208(%rbp), %rax
+    movq %rax, -240(%rbp)
+    movq -184(%rbp), %rax
     movq -200(%rbp), %rcx
     addq %rcx, %rax
-    movq %rax, -272(%rbp)
+    movq %rax, -248(%rbp)
+    movq -240(%rbp), %rax
+    movq -248(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -256(%rbp)
+    movq -216(%rbp), %rax
+    movq -256(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -264(%rbp)
     movq -264(%rbp), %rax
-    movq -272(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -280(%rbp)
-    movq -232(%rbp), %rax
-    movq -280(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -288(%rbp)
-    movq -288(%rbp), %rax
-    movq %rax, -296(%rbp)
+    movq %rax, -272(%rbp)
     movq -152(%rbp), %rax
     movabsq $9, %rcx
     addq %rcx, %rax
-    movq %rax, -304(%rbp)
+    movq %rax, -280(%rbp)
     movq -176(%rbp), %rax
+    movq -280(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -288(%rbp)
+    movq -32(%rbp), %rax
+    movq -288(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -296(%rbp)
+    movq -144(%rbp), %rax
+    movq -296(%rbp), %rcx
+    addq %rcx, %rax
+    movq %rax, -304(%rbp)
+    movq -272(%rbp), %rax
     movq -304(%rbp), %rcx
     addq %rcx, %rax
     movq %rax, -312(%rbp)
-    movq -32(%rbp), %rax
-    movq -312(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -320(%rbp)
-    movq -144(%rbp), %rax
-    movq -320(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -328(%rbp)
-    movq -296(%rbp), %rax
-    movq -328(%rbp), %rcx
-    addq %rcx, %rax
-    movq %rax, -336(%rbp)
-    movq -336(%rbp), %rax
+    movq -312(%rbp), %rax
     jmp .Lmain_epilogue
 .Lmain_epilogue:
     movq %rbp, %rsp

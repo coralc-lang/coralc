@@ -7,19 +7,9 @@
 	.type	main,@function
 main:                                   # @main
 	.cfi_startproc
-	pushq	%rbp
-	.cfi_def_cfa_offset 16
-	.cfi_offset %rbp, -16
-	movq	%rsp, %rbp
-	.cfi_def_cfa_register %rbp
-	subq	$32, %rsp
 # %bb.0:
 .LBB1_2:
-	movq	$42, -29(%rbp)
 	movl	$42, %eax
-	movq	%rbp, %rsp
-	popq	%rbp
-	.cfi_restore %rbp
 	.cfi_def_cfa %rsp, 8
 	retq
 .Lfunc_end1:

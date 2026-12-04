@@ -38,33 +38,23 @@ main:                                   # @main
 	.cfi_offset %rbp, -16
 	movq	%rsp, %rbp
 	.cfi_def_cfa_register %rbp
-	pushq	%rbx
-	.cfi_offset %rbx, -24
-	pushq	%r12
-	.cfi_offset %r12, -32
-	subq	$16, %rsp
-	movq	%rdi, %rbx
+	subq	$32, %rsp
 # %bb.0:
 .LBB5_7:
-	leaq	-32(%rbp), %r12
-	call	mkptr
-	movq	%rax, %rdi
-	testq	%rbx, %rbx
+	leaq	-16(%rbp), %rsi
+	leaq	-32(%rbp), %r8
+	testq	%rdi, %rdi
 	jne	.LBB5_9
-	movq	%r12, %rsi
+	movq	%rsi, %rdi
 	jmp	.LBB5_10
 # %bb.1:
 .LBB5_9:
-	movq	%rdi, %rsi
+	movq	%r8, %rdi
 # %bb.2:
 .LBB5_10:
-	movq	(%rsi), %rdi
-	movl	%edi, %eax
-	leaq	-16(%rbp), %rsp
-	popq	%r12
-	.cfi_restore %r12
-	popq	%rbx
-	.cfi_restore %rbx
+	movq	(%rdi), %rsi
+	movl	%esi, %eax
+	movq	%rbp, %rsp
 	popq	%rbp
 	.cfi_restore %rbp
 	.cfi_def_cfa %rsp, 8

@@ -12,8 +12,8 @@
 set -u
 cd "$(dirname "$0")"
 CORALC="${CORALC:-coralc}"
-CASES="${CASES:-cases_aa}"
-EXPECTED="${EXPECTED:-expected_aa}"
+CASES="${CASES:-cases/cases_aa}"
+EXPECTED="${EXPECTED:-expected/expected_aa}"
 TMP=/tmp/opencode/muvm-aa
 TIMEOUT="${TIMEOUT:-15}"
 mkdir -p "$TMP"
