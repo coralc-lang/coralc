@@ -39,7 +39,10 @@ import muvm::passes::diagnostics::safety { muvmPassSafety };
 import muvm::muvm { muvmCompileAsm, muvmOptions, MuvmOptions, OptLevel, CallingConvention, muvmCCId,
                   muvmOptimizeModule, muvmEmitModuleAsmForTarget, muvmTargetFromCC, MuvmTarget,
                   muvmTargetIsImplemented };
-import std::mman { alloc, dealloc, zero, copy };
+import muvm::intrinsics { irEnsureIntrinsics };
+import std::mman { alloc, dealloc, zero, copy, allocThreadSafe };
+import std::threadpool { ThreadPool };
+import std::intrinsics { cpu::cpuCount };
 import platform::libc { printf };
 import std::string { String };
 
@@ -810,6 +813,25 @@ Slice muvTuName(Muv* w, Arena* arena, u32 fileId, u32 shardIdx, u32 idx)
     }
     buf[n] = 0;
     return Slice { buf, n };
+}
+
+/* one parallel TU emit job: the module is built serially up front
+ * (it mutates the shared IrContext), then workers only read it and
+ * the context — emitModuleAsmForTarget writes a fresh String per TU.
+ * Intrinsic bodies are ensured serially beforehand so workers never
+ * mutate shared IrFuncs. */
+struct MuvEmitJob
+{
+    IrContext* ctx;
+    MuvmTarget target;
+    IrModule* mod;
+    str text;
+}
+
+void muvEmitWorker(void* p)
+{
+    MuvEmitJob* j = (MuvEmitJob*)p;
+    j->text = muvmEmitModuleAsmForTarget(j->mod, j->ctx, j->target);
 }
 
 pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, DiagnosticEngine* diag,
@@ -1625,8 +1647,12 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                     else tuFuncsLen = 0;
                 }
             }
+            /* per-TU modules are built serially (they mutate the shared
+             * IrContext); emission itself is parallel below */
+            IrModule** tkMods = alloc<IrModule*>((usize)w.tuCount);
+            MuvmTarget tkTarget = muvmTargetFromCC(cc);
             u32 k = 0;
-            while (k < w.tuCount && w.errors == 0 && result.tus != null)
+            while (k < w.tuCount && w.errors == 0 && result.tus != null && tkMods != null)
             {
                 u64 stamp = (u64)k + 1;
                 u32 fBeg = tuFuncOff != null ? tuFuncOff[k + 1] : 0;
@@ -1703,26 +1729,69 @@ pub MuvmResult generateMuvm(AstContext* ctx, File* file, MonoContext* mono, Diag
                     mi++;
                 }
                 /* bodies are already optimized — w.module went through
-                 * muvmOptimizeModule once above; emit only */
-                str asmText = muvmEmitModuleAsmForTarget(mk, w.ir,
-                                                       muvmTargetFromCC(cc));
-                if (asmText.ptr != null && asmText.len > 0)
-                {
-                    u32 kfid = w.tuFileId != null && k < w.tuCount
-                               ? w.tuFileId[k] : 0xFFFFFFFFu;
-                    u32 kshard = w.tuShard != null && k < w.tuCount
-                               ? w.tuShard[k] : 0;
-                    result.tus[k].name = muvTuName(&w, arena, kfid, kshard, k);
-                    if (result.tus[k].name.ptr == null) w.errors++;
-                    result.tus[k].text = Slice::from((u8*)asmText.ptr, asmText.len);
-                }
-                else
-                {
-                    w.errors++;
-                    printf(C"error: muvm asm generation failed (tu %u)\n", k);
-                }
+                 * muvmOptimizeModule once above; emit only. Intrinsic
+                 * bodies are ensured here, serially, so the parallel
+                 * emit workers below only read shared IR. */
+                irEnsureIntrinsics(w.ir, mk);
+                tkMods[k] = mk;
                 k++;
             }
+            if (tkMods != null && w.errors == 0)
+            {
+                MuvEmitJob* tjobs = alloc<MuvEmitJob>((usize)w.tuCount);
+                u32 tj = 0;
+                while (tj < w.tuCount && tjobs != null)
+                {
+                    tjobs[tj].ctx = w.ir;
+                    tjobs[tj].target = tkTarget;
+                    tjobs[tj].mod = tkMods[tj];
+                    tjobs[tj].text = str::empty();
+                    tj++;
+                }
+                u32 nth = cpuCount();
+                if (nth > w.tuCount) nth = w.tuCount;
+                bool pooled = false;
+                ThreadPool pool;
+                if (nth > 1 && allocThreadSafe() && tjobs != null && pool.init(nth))
+                {
+                    pooled = true;
+                    tj = 0;
+                    while (tj < w.tuCount) { pool.enqueue(muvEmitWorker, (void*)(tjobs + tj)); tj++; }
+                    /* deinit drains the queue then joins: every job has
+                     * run by the time it returns */
+                    pool.deinit();
+                }
+                if (!pooled && tjobs != null)
+                {
+                    tj = 0;
+                    while (tj < w.tuCount) { muvEmitWorker((void*)(tjobs + tj)); tj++; }
+                }
+                /* collect in TU order; first failure wins */
+                k = 0;
+                while (k < w.tuCount && w.errors == 0)
+                {
+                    str asmText = tjobs != null ? tjobs[k].text
+                        : muvmEmitModuleAsmForTarget(tkMods[k], w.ir, tkTarget);
+                    if (asmText.ptr != null && asmText.len > 0)
+                    {
+                        u32 kfid = w.tuFileId != null && k < w.tuCount
+                                   ? w.tuFileId[k] : 0xFFFFFFFFu;
+                        u32 kshard = w.tuShard != null && k < w.tuCount
+                                   ? w.tuShard[k] : 0;
+                        result.tus[k].name = muvTuName(&w, arena, kfid, kshard, k);
+                        if (result.tus[k].name.ptr == null) w.errors++;
+                        result.tus[k].text = Slice::from((u8*)asmText.ptr, asmText.len);
+                    }
+                    else
+                    {
+                        w.errors++;
+                        printf(C"error: muvm asm generation failed (tu %u)\n", k);
+                    }
+                    k++;
+                }
+                if (tjobs != null) dealloc<MuvEmitJob>(tjobs);
+            }
+            if (tkMods != null) dealloc<IrModule*>(tkMods);
             muvTuUsesFree(&tu);
             if (tuFuncOff != null) dealloc<u32>(tuFuncOff);
             if (tuFuncs != null) dealloc<IrFunc*>(tuFuncs);
