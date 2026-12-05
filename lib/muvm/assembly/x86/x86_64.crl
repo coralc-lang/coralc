@@ -8,13 +8,14 @@
 // the legacy table. Entry points: encodeLine (one line, no object) and
 // assembleText (whole unit into an AsmObject with symbols + relocs).
 import muvm::assembly::common { AsmLine, AsmOperand, AsmOpKind, AsmParseError, AsmLexer, parseAttLine, asmOperandEmpty, asmLineEmpty };
-import muvm::assembly::x86::common { X86Reg, X86RegClass, lookupReg, isVectorReg, nameEq, nameHash, AsmBytes, X86Rex, X86Vex, encodeMem, encodeRegReg };
+import muvm::assembly::x86::common { X86Reg, X86RegClass, lookupReg, isVectorReg, nameEq, nameHash, asmCas64, gprNameFor, AsmBytes, X86Rex, X86Vex, encodeMem, encodeRegReg };
 import muvm::assembly::x86::obj { AsmObject, AsmSection, AsmSymbol, AsmReloc, AsmRelocKind, asmAddReloc, asmFindOrAddSym, asmFindSym, asmSecData, asmSecSize, asmSecNobits, asmSecZero, asmSecBumpAlign, asmSecAlignPtr, asmSecExec, asmSecName, asmSecShf, asmSecLastData, asmSecSetLastData, asmFindXSection, asmAddXSection, asmAddPendingDiff, AsmPendingDiff, asmLebAddPend, asmLebFindKey, asmLebSetKey, AsmLebCtx, AsmLebPend, asmLebCtxNew, asmLebCtxDeinit, asmObjectNew, asmObjectDeinit };
 import muvm::assembly::x86::x86_avx { EncodeCtx, ctxNew, tryVecTable, X86Relax, X86RelaxSite, X86RelaxPatch };
 import muvm::assembly::x86::x86_sse { trySseTable };
 import muvm::assembly::x86::dwarfline { asmLineFile, asmLineLoc, asmLineEndProc, asmLineFlush, asmCfiProc, asmCfiDir };
 import core::char_util { isAlpha, isDigit, isSpace };
 import platform::libc { free, malloc, realloc };
+import std::vec { Vec };
 
 // operand-size suffixes
 u8 sizeOfSuffix(str s)
@@ -251,9 +252,12 @@ FormRow[] _forms = {
     { "shld", SZ248, 10, 0x0F, 0xA4, NOREG, 1, false, false, false, 0 },
     { "shrd", SZ248, 10, 0x0F, 0xAC, NOREG, 1, false, false, false, 0 },
 
-    // xchg
+    // xchg — commutative, so both AT&T operand orders appear; the
+    // FS_R_RM rows cover `xchg r/m, reg` (mem-first)
     { "xchg", SZ1248, 1, 0x86, 0, NOREG, 0, false, false, false, 0 },
     { "xchg", SZ248,  1, 0x87, 0, NOREG, 0, false, false, false, 0 },
+    { "xchg", SZ1248, 2, 0x86, 0, NOREG, 0, false, false, false, 0 },
+    { "xchg", SZ248,  2, 0x87, 0, NOREG, 0, false, false, false, 0 },
 
     // movzx/movsx family — suffix forms mapped to these bases by the
     // matcher; immW follows the source size
@@ -414,13 +418,22 @@ MmxRow[] _mmxOps = {
 // mnemonic → _forms row chains (see x86_sse.crl); descending insertion
 // keeps traversal in table order
 u32[512] _formHead;
-u32[184] _formNext;
+u32[186] _formNext;
 bool _formReady = false;
+u64 _formInitLock = 0;
+
+void formHashEnsure()
+{
+    if (_formReady) return;
+    while (!asmCas64(&_formInitLock, 0, 1)) {}
+    if (!_formReady) formHashBuild();
+    _formInitLock = 0;
+}
 
 void formHashBuild()
 {
     for (u32 i = 0; i < 512; i++) _formHead[i] = 0;
-    for (u32 i = 184; i > 0; i--)
+    for (u32 i = 186; i > 0; i--)
     {
         u32 h = nameHash(_forms[i - 1].base) & 511;
         _formNext[i - 1] = _formHead[h];
@@ -431,7 +444,7 @@ void formHashBuild()
 
 bool isFullMnem(str mnem)
 {
-    if (!_formReady) formHashBuild();
+    formHashEnsure();
     u32 ri = _formHead[nameHash(mnem) & 511];
     while (ri != 0)
     {
@@ -1476,6 +1489,23 @@ pub bool matchAndEncode(AsmLine* line, EncodeCtx* ctx, AsmParseError* err)
     u8 size = 0;
     if (!splitMnemonic(line->mnem, &base, &size, err)) return false;
 
+    /* the backend sometimes prints a 64-bit gpr name under a narrow
+     * suffix (`movl 0(%rdi), %r10`); gas rejects that but the intended
+     * operand is unambiguous — narrow every plain reg operand to the
+     * mnemonic's width. Memory operands keep 64-bit address names. */
+    if (size != 0 && size != 8)
+    {
+        for (u32 oi = 0; oi < line->nops; oi++)
+        {
+            AsmOperand* op = &line->ops[oi];
+            if (op->kind != AsmOpKind::Reg) continue;
+            X86Reg* r = lookupReg(op->text);
+            if (r == null || (X86RegClass)r->cls != X86RegClass::RcGpr || r->size != 8) continue;
+            str nn = gprNameFor(r->num, size);
+            if (!nn.isEmpty()) op->text = nn;
+        }
+    }
+
     // jcc / setcc / cmovcc via the condition table
     i32 cc = -1;
     bool isJcc = false;
@@ -1864,7 +1894,7 @@ pub bool matchAndEncode(AsmLine* line, EncodeCtx* ctx, AsmParseError* err)
     }
 
     // table walk over the mnemonic's hash chain only
-    if (!_formReady) formHashBuild();
+    formHashEnsure();
     u32 fri = _formHead[nameHash(base) & 511];
     while (fri != 0)
     {
@@ -3309,12 +3339,14 @@ void relaxFree(X86Relax* r)
     r->state = null;
 }
 
-bool assemblePassOnce(str text, AsmObject* obj, AsmParseError* err, X86Relax* relax)
+// lexes every source line once up front; the fixpoint passes replay the
+// parsed lines instead of re-lexing the whole text each pass. Encoding
+// may rewrite a line's operands/mnemonic, so every pass works on a
+// private copy — identical to the old re-parse-each-pass behaviour.
+bool parseAsmLines(str text, Vec<AsmLine>* out, AsmParseError* err)
 {
-    u32 lineNo = 0;
     usize i = 0;
-    i32 sec = 1;
-    bool discard = false;
+    u32 lineNo = 0;
     while (i < text.len)
     {
         usize start = i;
@@ -3323,20 +3355,33 @@ bool assemblePassOnce(str text, AsmObject* obj, AsmParseError* err, X86Relax* re
         if (i < text.len) i++;
         lineNo++;
         if (atAssignmentLine(ln)) continue;
-
         AsmLine line = asmLineEmpty();
         if (!parseAttLine(ln, lineNo, &line, err)) return false;
-        err->lineNo = lineNo;
+        out->push(line);
+    }
+    return true;
+}
+
+bool assemblePassLines(Vec<AsmLine>* lines, AsmObject* obj, AsmParseError* err, X86Relax* relax)
+{
+    usize ni = 0;
+    i32 sec = 1;
+    bool discard = false;
+    while (ni < lines->count())
+    {
+        AsmLine line = *lines->atPtr(ni);
+        ni++;
+        err->lineNo = line.lineNo;
         if (line.hasLabel && !discard)
         {
             i32 si = asmFindOrAddSym(obj, line.label);
-            if (si < 0) { err->msg = "too many symbols"; err->lineNo = lineNo; return false; }
+            if (si < 0) { err->msg = "too many symbols"; err->lineNo = line.lineNo; return false; }
             obj->syms[si].defined = true;
             obj->syms[si].value = asmSecSize(obj, sec);
             obj->syms[si].section = sec;
         }
-        if (line->isEmpty) continue;
-        if (line->isDirective)
+        if (line.isEmpty) continue;
+        if (line.isDirective)
         {
             str prevNm = asmSecName(obj, sec);
             bool wasDbgLine = prevNm.equals(".debug_line");
@@ -3354,7 +3399,7 @@ bool assemblePassOnce(str text, AsmObject* obj, AsmParseError* err, X86Relax* re
         if (asmSecNobits(obj, sec))
         {
             err->msg = "instruction in nobits section";
-            err->lineNo = lineNo;
+            err->lineNo = line.lineNo;
             return false;
         }
         AsmBytes tmp = AsmBytes::new();
@@ -3465,6 +3510,14 @@ pub bool assembleText(str text, AsmObject* obj, AsmParseError* err)
         .patches = null, .npatches = 0, .cappatches = 0,
         .state = null, .nstate = 0, .next = 0, .hasState = false, .oom = false };
     bool ok = false;
+    Vec<AsmLine> lines = Vec<AsmLine>::new();
+    if (!parseAsmLines(text, &lines, err))
+    {
+        lines.dispose();
+        relaxFree(&relax);
+        asmLebCtxDeinit(ctx);
+        return false;
+    }
     for (u32 pass = 0; pass < 20; pass++)
     {
         AsmObject tmp = asmObjectNew();
@@ -3472,7 +3525,7 @@ pub bool assembleText(str text, AsmObject* obj, AsmParseError* err)
         relax.nsites = 0;
         relax.npatches = 0;
         relax.next = 0;
-        if (!assemblePassOnce(text, &tmp, err, &relax))
+        if (!assemblePassLines(&lines, &tmp, err, &relax))
         {
             asmObjectDeinit(&tmp);
             break;
@@ -3505,6 +3558,7 @@ pub bool assembleText(str text, AsmObject* obj, AsmParseError* err)
         }
         asmObjectDeinit(&tmp);
     }
+    lines.dispose();
     relaxFree(&relax);
     asmLebCtxDeinit(ctx);
     if (!ok && err->msg.isEmpty()) err->msg = "fixpoint did not converge";

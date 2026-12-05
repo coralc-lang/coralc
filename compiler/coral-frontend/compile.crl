@@ -23,14 +23,16 @@ use build::parser { CrlbParser };
 use build::ast { CrlbNode, CrlbNodeKind, CrlbField, Value, ValueArray };
 
 import core::cchar { cchar };
-import std::mman { alloc, dealloc };
+import std::mman { alloc, dealloc, allocThreadSafe };
 import std::intrinsics { memory::memchr, memory::memcmp };
 import std::ios { print };
 import std::vec { Vec };
 import std::string { String };
 import std::result { Result };
 import std::fs { createDirRecursive, fileChmod, renameFile, IoError };
-import platform::libc { getenv, printf, snprintf };
+import std::threadpool { ThreadPool };
+import std::intrinsics { cpu::cpuCount };
+import platform::libc { printf, snprintf };
 import std::time { Timespec, nowMonotonic, subTimespec };
 
 /* the --platform/--flag {platform=...} value picks the module calling
@@ -113,6 +115,20 @@ bool asmHasMain(Slice body)
     return codeHasSlice(body, "\nmain:");
 }
 
+/* one TU's assembly job for the parallel link phase: workers only
+ * touch their own slot; the main thread collects results in TU order
+ * so object/link order stays deterministic */
+struct TuJob
+{
+    Slice name;
+    Slice text;
+    bool coff;
+    Vec<u8> obj;
+    String err;
+    bool ok;
+    bool ran;
+}
+
 /* assemble one TU's asm text into an object file in memory.
  * coff selects the PE/COFF emitter (windows targets), ELF otherwise. */
 bool muvAsmToObj(Slice text, bool coff, str name, Vec<u8>* objOut, String* err)
@@ -147,6 +163,13 @@ bool muvAsmToObj(Slice text, bool coff, str name, Vec<u8>* objOut, String* err)
     out.deinit();
     asmObjectDeinit(&obj);
     return true;
+}
+
+void tuAsmWorker(void* arg)
+{
+    TuJob* j = (TuJob*)arg;
+    j->ok = muvAsmToObj(j->text, j->coff, j->name.asStr(), &j->obj, &j->err);
+    j->ran = true;
 }
 
 /* write `<dir>/<name>` where dir may be empty (then just name) */
@@ -235,7 +258,7 @@ str firstExistingLib(Linker* lk, str* cands, u32 nc, String* err)
  * hasMain picks exe vs shared-object output; project builds additionally
  * archive .o (always) and .s (--emit-asm) under artDir (.coral/…). */
 i32 linkMuvm(str outPath, MuvmResult* muv, bool hasMain, bool coff,
-              bool project, Slice artDir, bool emitAsm,
+              bool project, Slice artDir, bool emitAsm, bool timed,
               Slice* linkLibs, u32 linkLibsLen, Slice* linkFlags, u32 linkFlagsLen)
 {
     Config cfg = configFor(Arch::X86_64);
@@ -253,17 +276,21 @@ i32 linkMuvm(str outPath, MuvmResult* muv, bool hasMain, bool coff,
     String err = String::new();
     bool madeDir = project && artDir.len > 0;
     i32 status = 0;
+    bool timedLink = timed;
+    Timespec tLink0 = timedLink ? nowMonotonic() : Timespec { .sec = 0, .nsec = 0 };
+    Timespec tAsmEnd = tLink0;
 
     u32 n = muv->tusLen > 1 ? muv->tusLen : 1;
-    u32 ti = 0;
-    while (ti < n && status == 0)
+
+    /* archive the asm text up front so a failed TU still leaves
+     * its .s behind for debugging */
+    if (emitAsm && project && artDir.len > 0)
     {
-        Slice nm = muv->tusLen > 1 ? muv->tus[ti].name : Slice::fromStr("main");
-        Slice tx = muv->tusLen > 1 ? muv->tus[ti].text : muv->asmText;
-        /* archive the asm text up front so a failed TU still leaves
-         * its .s behind for debugging */
-        if (emitAsm && project && artDir.len > 0)
+        u32 si = 0;
+        while (si < n)
         {
+            Slice nm = muv->tusLen > 1 ? muv->tus[si].name : Slice::fromStr("main");
+            Slice tx = muv->tusLen > 1 ? muv->tus[si].text : muv->asmText;
             usize sn = nm.len + 2;
             u8* snb = alloc<u8>(sn + 1);
             if (snb != null)
@@ -277,37 +304,116 @@ i32 linkMuvm(str outPath, MuvmResult* muv, bool hasMain, bool coff,
                     print("coralc: warning: cannot write {}\n", (const cchar*)snb);
                 dealloc<u8>(snb);
             }
+            si++;
         }
-        Vec<u8> obj = Vec<u8>::new();
-        if (!muvAsmToObj(tx, coff, nm.asStr(), &obj, &err))
+    }
+
+    /* assemble every TU, in parallel when there is more than one:
+     * assembly is by far the dominant link cost and each TU is
+     * independent. Results are collected in TU order below so object
+     * order (and therefore link order) is unchanged. */
+    TuJob* jobs = alloc<TuJob>((usize)n);
+    if (jobs == null)
+    {
+        print("error: out of memory\n");
+        status = 3;
+    }
+    else
+    {
+        u32 ji = 0;
+        while (ji < n)
         {
-            print("error: {}\n", err.asView());
-            err.free();
-            obj.dispose();
-            status = 3;
-            break;
+            jobs[ji].name = muv->tusLen > 1 ? muv->tus[ji].name : Slice::fromStr("main");
+            jobs[ji].text = muv->tusLen > 1 ? muv->tus[ji].text : muv->asmText;
+            jobs[ji].coff = coff;
+            jobs[ji].obj = Vec<u8>::new();
+            jobs[ji].err = String::new();
+            jobs[ji].ok = false;
+            jobs[ji].ran = false;
+            ji++;
         }
-        /* archive the object for project builds */
-        if (project && artDir.len > 0)
+
+        u32 nth = cpuCount();
+        if (nth > n) nth = n;
+        bool pooled = false;
+        ThreadPool pool;
+        /* the allocator must be thread-safe for workers to allocate;
+         * platforms without per-thread heaps (windows) stay sequential */
+        if (nth > 1 && allocThreadSafe())
         {
-            usize on = nm.len + 2;
-            u8* onb = alloc<u8>(on + 1);
-            if (onb != null)
+            if (pool.init(nth))
             {
-                usize w = 0;
-                usize k = 0;
-                while (k < nm.len) { onb[w] = nm.ptr[k]; w++; k++; }
-                onb[w] = 46; onb[w + 1] = 111; onb[w + 2] = 0;
-                str ons = str { .ptr = onb, .len = nm.len + 2 };
-                Slice od = Slice::from(obj.data, (usize)obj.len);
-                if (!artWrite(artDir, ons, od, &madeDir))
-                    print("coralc: warning: cannot write {}\n", (const cchar*)onb);
-                dealloc<u8>(onb);
+                pooled = true;
+                u32 ei = 0;
+                while (ei < n) { pool.enqueue(tuAsmWorker, (void*)(jobs + ei)); ei++; }
+                /* deinit drains the queue then joins: every job has
+                 * run by the time it returns */
+                pool.deinit();
             }
         }
-        lk.addObject(nm.asStr(), str { .ptr = obj.data, .len = (usize)obj.len });
-        obj.dispose();
-        ti++;
+        if (!pooled)
+        {
+            u32 wi = 0;
+            while (wi < n) { tuAsmWorker((void*)(jobs + wi)); wi++; }
+        }
+
+        if (timedLink) tAsmEnd = nowMonotonic();
+
+        /* collect in TU order; the first failure wins, matching the
+         * old sequential early-exit */
+        u32 ci = 0;
+        while (ci < n && status == 0)
+        {
+            TuJob* j = jobs + ci;
+            if (!j->ran || !j->ok)
+            {
+                if (j->ran && j->err.len > 0)
+                    print("error: {}\n", j->err.asView());
+                else
+                    print("error: asm job {} did not run\n", (i32)ci);
+                status = 3;
+            }
+            else
+            {
+                if (project && artDir.len > 0)
+                {
+                    usize on = j->name.len + 2;
+                    u8* onb = alloc<u8>(on + 1);
+                    if (onb != null)
+                    {
+                        usize w = 0;
+                        usize k = 0;
+                        while (k < j->name.len) { onb[w] = j->name.ptr[k]; w++; k++; }
+                        onb[w] = 46; onb[w + 1] = 111; onb[w + 2] = 0;
+                        str ons = str { .ptr = onb, .len = j->name.len + 2 };
+                        Slice od = Slice::from(j->obj.data, (usize)j->obj.len);
+                        if (!artWrite(artDir, ons, od, &madeDir))
+                            print("coralc: warning: cannot write {}\n", (const cchar*)onb);
+                        dealloc<u8>(onb);
+                    }
+                }
+                lk.addObject(j->name.asStr(), str { .ptr = j->obj.data, .len = (usize)j->obj.len });
+            }
+            ci++;
+        }
+        /* free every job's buffers (consumed or not) */
+        u32 fi = 0;
+        while (fi < n)
+        {
+            jobs[fi].obj.dispose();
+            jobs[fi].err.free();
+            fi++;
+        }
+        dealloc<TuJob>(jobs);
+        if (timedLink)
+        {
+            Timespec tObjEnd = nowMonotonic();
+            Timespec dA = subTimespec(tAsmEnd, tLink0);
+            Timespec dO = subTimespec(tObjEnd, tAsmEnd);
+            printf(C"coralc: link asm=%d.%03ds obj=%d.%03ds\n",
+                (i32)dA.sec, (i32)(dA.nsec / 1000000),
+                (i32)dO.sec, (i32)(dO.nsec / 1000000));
+        }
     }
 
     /* explicit link libs from the build file: raw paths/archives go in
@@ -434,7 +540,7 @@ pub i32 compileUnitTo(str inPath, str outPath, Options* o, Slice* modKeys, Slice
         .collectDocs = false,
         .colorMode = o->colorMode,
     };
-    bool timed = getenv(C"CORALC_TIME") != null;
+    bool timed = o->time;
     Timespec t0 = nowMonotonic();
     CompileUnit unit = analyzeForCompile(src.ptr, len, inZ, o->flagNames, o->flagValues, o->flagsCount, o->errorLimit, o->quiet, modKeys, modVals, modLen, &aopts, null);
     Timespec t1 = nowMonotonic();
@@ -530,7 +636,7 @@ pub i32 compileUnitTo(str inPath, str outPath, Options* o, Slice* modKeys, Slice
     } else {
         bool coff = cc == CallingConvention::Win64;
         i32 st = linkMuvm(outPath, &muv, hasMain, coff, project, o->artifactDir,
-                          o->emitAsm, o->linkLibs, o->linkLibsLen, o->linkFlags, o->linkFlagsLen);
+                          o->emitAsm, timed, o->linkLibs, o->linkLibsLen, o->linkFlags, o->linkFlagsLen);
         Timespec t3 = nowMonotonic();
         if (timed)
         {
