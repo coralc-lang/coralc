@@ -78,45 +78,110 @@ pub Cell meet(Cell a, Cell b)
     return top();
 }
 
+// Open-addressing id -> Cell map. Value ids come from a module-global
+// counter, so a dense array indexed by id would size itself to the
+// largest id in the function — hundreds of thousands of mostly-empty
+// cells per function. A hash sized to the function's actual value count
+// is orders of magnitude smaller; key 0 is the empty slot (stored key
+// is id + 1 so id 0 remains representable).
 pub struct Lattice
 {
-    Cell* cells;
+    u32* keys;
+    Cell* vals;
     u32 cap;
+    u32 count;
 }
 
 pub Lattice latticeNew()
 {
     Lattice l;
-    l.cells = null;
+    l.keys = null;
+    l.vals = null;
     l.cap = 0;
+    l.count = 0;
     return l;
+}
+
+// Pre-size the table for an expected entry count — avoids the
+// doubling-realloc chain (and its page-fault storm) on large functions.
+pub void latticeReserve(Lattice* l, u32 expect)
+{
+    if (l == null || l->cap != 0) return;
+    u32 ncap = 256;
+    while (ncap < expect * 10 / 7 + 1) ncap *= 2;
+    l->keys = alloc<u32>((usize)ncap);
+    l->vals = alloc<Cell>((usize)ncap);
+    if (l->keys == null || l->vals == null)
+    {
+        if (l->keys != null) dealloc<u32>(l->keys);
+        if (l->vals != null) dealloc<Cell>(l->vals);
+        l->keys = null;
+        l->vals = null;
+        l->cap = 0;
+        return;
+    }
+    for (u32 i = 0; i < ncap; i++) l->keys[i] = 0;
+    l->cap = ncap;
+    l->count = 0;
 }
 
 pub void latticeDestroy(Lattice* l)
 {
-    if (l->cells != null) dealloc<Cell>(l->cells);
-    l->cells = null;
+    if (l->keys != null) dealloc<u32>(l->keys);
+    if (l->vals != null) dealloc<Cell>(l->vals);
+    l->keys = null;
+    l->vals = null;
     l->cap = 0;
+    l->count = 0;
 }
 
-void latticeEnsure(Lattice* l, u32 id)
+u32 _latticeHash(u32 id)
 {
-    if (id < l->cap) return;
-    u32 nc = l->cap ? l->cap * 2 : 32;
-    while (nc <= id) nc *= 2;
-    Cell* ncCells = alloc<Cell>((usize)nc);
-    for (u32 i = 0; i < nc; i++)
-    {
-        ncCells[i].kind = LatticeKind::Bottom;
-        ncCells[i].val = 0;
+    u64 h = (u64)(id + 1) * 0x9E3779B1UL;
+    h ^= h >> 16;
+    return (u32)h;
+}
+
+// slot index of id, or 0xFFFFFFFF when absent
+u32 _latticeFind(Lattice* l, u32 id)
+{
+    if (l->cap == 0) return 0xFFFFFFFF;
+    u32 want = id + 1;
+    u32 h = _latticeHash(id) & (l->cap - 1);
+    loop {
+        u32 k = l->keys[h];
+        if (k == 0) return 0xFFFFFFFF;
+        if (k == want) return h;
+        h = (h + 1) & (l->cap - 1);
     }
-    if (l->cells != null)
+}
+
+void _latticeGrow(Lattice* l)
+{
+    u32 ncap = l->cap ? l->cap * 2 : 256;
+    u32* nkeys = alloc<u32>((usize)ncap);
+    Cell* nvals = alloc<Cell>((usize)ncap);
+    for (u32 i = 0; i < ncap; i++) nkeys[i] = 0;
+    if (nkeys == null || nvals == null)
     {
-        for (u32 i = 0; i < l->cap; i++) ncCells[i] = l->cells[i];
-        dealloc<Cell>(l->cells);
+        if (nkeys != null) dealloc<u32>(nkeys);
+        if (nvals != null) dealloc<Cell>(nvals);
+        return;   // keep old table; inserts degrade to no-ops
     }
-    l->cells = ncCells;
-    l->cap = nc;
+    for (u32 i = 0; i < l->cap; i++)
+    {
+        u32 k = l->keys[i];
+        if (k == 0) continue;
+        u32 h = _latticeHash(k - 1) & (ncap - 1);
+        while (nkeys[h] != 0) h = (h + 1) & (ncap - 1);
+        nkeys[h] = k;
+        nvals[h] = l->vals[i];
+    }
+    if (l->keys != null) dealloc<u32>(l->keys);
+    if (l->vals != null) dealloc<Cell>(l->vals);
+    l->keys = nkeys;
+    l->vals = nvals;
+    l->cap = ncap;
 }
 
 // id-parameter helper that also accepts raw SSA values — when the cell
@@ -127,14 +192,15 @@ pub Cell latticeGet(Lattice* l, IrValue* v)
     u32 id = v->id;
     bool isFloat = v != null && v->kind == IrValueKind::ConstFloat;
     u32 fw = isFloat && v->type != null ? v->type->width : 64;
-    if (l->cells == null || id >= l->cap)
+    u32 slot = _latticeFind(l, id);
+    if (slot == 0xFFFFFFFF)
     {
         if (isFloat) { return floatConstCell(v->valData, fw); }
         if (v->kind == IrValueKind::ConstInt || v->kind == IrValueKind::ConstFloat)
             return constCell(v->valData);
         return bottom();
     }
-    Cell c = l->cells[id];
+    Cell c = l->vals[slot];
     if (c.kind == LatticeKind::Const && !isFloat) return c;
     if (isFloat && c.kind == LatticeKind::Const) return c;
     if (c.kind == LatticeKind::Bottom && v->kind == IrValueKind::ConstInt)
@@ -149,19 +215,35 @@ pub Cell latticeGet(Lattice* l, IrValue* v)
 // returns true if the cell moved
 pub bool latticeSet(Lattice* l, u32 id, Cell c)
 {
-    if (id >= l->cap) latticeEnsure(l, id);
-    Cell* dst = &l->cells[id];
+    if (c.kind == LatticeKind::Bottom) return false;  // absent == Bottom
+    if ((l->count + 1) * 10 >= l->cap * 7) _latticeGrow(l);
+    if (l->cap == 0) return false;
+    u32 want = id + 1;
+    u32 h = _latticeHash(id) & (l->cap - 1);
+    loop {
+        u32 k = l->keys[h];
+        if (k == 0)
+        {
+            l->keys[h] = want;
+            l->vals[h] = c;
+            l->count++;
+            return true;
+        }
+        if (k == want) break;
+        h = (h + 1) & (l->cap - 1);
+    }
+    Cell* dst = &l->vals[h];
     if (dst->kind == c.kind && (c.kind != LatticeKind::Const || dst->val == c.val)) return false;
     u32 cur = (u32)dst->kind;
-    u32 want = (u32)c.kind;
+    u32 wantK = (u32)c.kind;
     u64 prevVal = dst->val;
-    if (want < cur)
+    if (wantK < cur)
     {
-        if (gVerbose) eprintln("sccp: REJECT narrow id={} (want {} < cur {})", id, want, cur);
+        if (gVerbose) eprintln("sccp: REJECT narrow id={} (want {} < cur {})", id, wantK, cur);
         return false;  // would narrow — reject
     }
     if (gVerbose)
-        eprintln("sccp: cell id={} {} -> {} (val {} -> {})", id, cur, want, prevVal, c.val);
+        eprintln("sccp: cell id={} {} -> {} (val {} -> {})", id, cur, wantK, prevVal, c.val);
     dst->kind = c.kind;
     dst->val = c.val;
     return true;

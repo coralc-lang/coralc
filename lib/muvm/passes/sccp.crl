@@ -16,7 +16,7 @@ import muvm::irOps { IrOpcode, irOpcodeStr };
 import std::ios { eprintln };
 import muvm::irtypes { IrContext, IrFunc, IrBlock, IrInst, IrValue, IrValueKind, IrType, IrTypeKind };
 import muvm::passes::common { gVerbose, PtrIndex };
-import muvm::passes::sccp_lattice { Lattice, Cell, LatticeKind, latticeGet, latticeSet, latticeNew, latticeDestroy, evaluate, constCell, top, bottom };
+import muvm::passes::sccp_lattice { Lattice, Cell, LatticeKind, latticeGet, latticeSet, latticeNew, latticeReserve, latticeDestroy, evaluate, constCell, top, bottom };
 import std::mman { alloc, dealloc, copy };
 
 pub struct SccpPass
@@ -162,7 +162,15 @@ pub struct SccpPass
         u32 nblocks = func->nblocks;
         if (nblocks == 0) return false;
 
+        u32 ninst = 0;
+        for (u32 bi = 0; bi < nblocks; bi++)
+        {
+            IrBlock* bb = func->blocks[bi];
+            if (bb != null) ninst += bb->ninsts;
+        }
+
         Lattice L = latticeNew();
+        if (ninst > 0) latticeReserve(&L, ninst + func->nargs + 16);
         // Seed every function argument as overdefined — an argument can
         // carry any value and never becomes a compile-time constant.
         // Without this, icmp/branch conditions computed from an argument
@@ -178,87 +186,155 @@ pub struct SccpPass
         for (u32 i = 0; i < nblocks; i++) reachable[i] = false;
         reachable[0] = true;
 
-        bool changed = true;
-        u64 iters = 0;
-        while (changed)
+        // Worklist fixpoint instead of the old round-robin rescan: an
+        // instruction is re-evaluated only when one of its operand
+        // values' cells moved. Cells only move Bottom→Const→Top, so each
+        // value changes a bounded number of times and total work is
+        // O(values × uses) rather than O(rounds × insts).
+        if (ninst == 0) { dealloc<bool>(reachable); latticeDestroy(&L); self.bidx.deinit(); return false; }
+
+        IrInst** insts = alloc<IrInst*>((usize)ninst);
+        u32 ni = 0;
+        for (u32 bi = 0; bi < nblocks; bi++)
         {
-            changed = false;
-            iters++;
-            if (iters > 10000) break;      // safety net
-            for (u32 bi = 0; bi < nblocks; bi++)
+            IrBlock* bb = func->blocks[bi];
+            if (bb == null) continue;
+            for (u32 ii = 0; ii < bb->ninsts; ii++)
             {
-                if (!reachable[bi]) continue;
-                IrBlock* bb = func->blocks[bi];
-                if (bb == null) continue;
-                for (u32 ii = 0; ii < bb->ninsts; ii++)
+                if (bb->insts[ii] != null) insts[ni++] = bb->insts[ii];
+            }
+        }
+        ninst = ni;
+
+        // inst pointer -> local index, for the in-queue dedup flags
+        PtrIndex iidx = PtrIndex::new();
+        iidx.buildPtrs((usize)func, (usize*)insts, ninst);
+        bool* inq = alloc<bool>((usize)ninst);
+        for (u32 i = 0; i < ninst; i++) inq[i] = false;
+
+        // ring buffer; inq caps live entries at ninst, so a pow2 cap
+        // >= 2*ninst can never overflow
+        u32 wcap = 16;
+        while (wcap < ninst * 2) wcap *= 2;
+        IrInst** wl = alloc<IrInst*>((usize)wcap);
+        u32 wmask = wcap - 1;
+        u32 qh = 0;
+        u32 qt = 0;
+
+        // seed: everything in the entry block
+        {
+            IrBlock* entry = func->blocks[0];
+            if (entry != null)
+                for (u32 ii = 0; ii < entry->ninsts; ii++)
                 {
-                    IrInst* inst = bb->insts[ii];
+                    IrInst* inst = entry->insts[ii];
                     if (inst == null) continue;
-                    u32 id = inst->base.id;
-                    if (gVerbose) eprintln("sccp dump inst id={} op={}", id, irOpcodeStr(inst->opcode));
-                    Cell after = evaluate(&L, inst);
-                    if (latticeSet(&L, id, after)) changed = true;
+                    u32 idx = iidx.get((usize)inst);
+                    if (idx == 0xFFFFFFFF || inq[idx]) continue;
+                    wl[qt & wmask] = inst; qt++; inq[idx] = true;
                 }
-                IrInst* term = null;
-                if (bb->ninsts > 0) term = bb->insts[bb->ninsts - 1];
-                if (term != null)
+        }
+
+        u64 pops = 0;
+        u64 popCap = (u64)ninst * 200 + 100000;
+        while (qh < qt)
+        {
+            IrInst* inst = wl[qh & wmask];
+            qh++;
+            u32 idx = iidx.get((usize)inst);
+            if (idx != 0xFFFFFFFF) inq[idx] = false;
+            IrBlock* pb = inst->parent;
+            u32 pidx = pb != null ? self.blockIndexOf(func, pb) : 0xFFFFFFFF;
+            if (pidx == 0xFFFFFFFF || !reachable[pidx]) continue;
+            if (++pops > popCap) { if (gVerbose) eprintln("sccp: worklist cap hit func={}", func->base.name); break; }
+
+            Cell after = evaluate(&L, inst);
+            u32 id = inst->base.id;
+            if (latticeSet(&L, id, after))
+            {
+                IrValue* res = &inst->base;
+                for (u32 j = 0; j < res->nusers; j++)
                 {
-                    for (u32 sj = 0; sj < bb->nsuccs; sj++)
+                    IrInst* u = res->users[j];
+                    if (u == null) continue;
+                    u32 uidx = iidx.get((usize)u);
+                    if (uidx == 0xFFFFFFFF || inq[uidx]) continue;
+                    wl[qt & wmask] = u; qt++; inq[uidx] = true;
+                }
+            }
+
+            // terminator admission — same edge rules as the old scan
+            if (pb != null && pb->ninsts > 0 && pb->insts[pb->ninsts - 1] == inst)
+            {
+                IrInst* term = inst;
+                for (u32 sj = 0; sj < pb->nsuccs; sj++)
+                {
+                    u32 sIdx = self.blockIndexOf(func, pb->succs[sj]);
+                    if (sIdx == 0xFFFFFFFF) continue;
+                    bool admit = false;
+                    switch (term->opcode)
                     {
-                        u32 sIdx = self.blockIndexOf(func, bb->succs[sj]);
-                        if (sIdx == 0xFFFFFFFF) continue;
-                        bool admit = false;
-                        switch (term->opcode)
-                        {
-                            IrOpcode::Br => { admit = true; break; },
-                            IrOpcode::CondBr => {
-                                Cell d = latticeGet(&L, term->ops[0]);
-                                if (d.kind == LatticeKind::Bottom) admit = false;
-                                else if (d.kind == LatticeKind::Top) admit = true;
-                                else admit = (((d.val & 1) != 0) == (sj == 0));
-                                break;
-                            },
-                            IrOpcode::Switch => {
-                                Cell d = latticeGet(&L, term->ops[0]);
-                                if (d.kind == LatticeKind::Bottom) admit = false;
-                                else if (d.kind == LatticeKind::Top) admit = true;
+                        IrOpcode::Br => { admit = true; break; },
+                        IrOpcode::CondBr => {
+                            Cell d = latticeGet(&L, term->ops[0]);
+                            if (d.kind == LatticeKind::Bottom) admit = false;
+                            else if (d.kind == LatticeKind::Top) admit = true;
+                            else admit = (((d.val & 1) != 0) == (sj == 0));
+                            break;
+                        },
+                        IrOpcode::Switch => {
+                            Cell d = latticeGet(&L, term->ops[0]);
+                            if (d.kind == LatticeKind::Bottom) admit = false;
+                            else if (d.kind == LatticeKind::Top) admit = true;
+                            else
+                            {
+                                if (sj == 0)
+                                {
+                                    bool anyCase = false;
+                                    for (u32 j = 2; j + 1 < term->nops; j += 2)
+                                    {
+                                        IrValue* cv = term->ops[j];
+                                        if (cv->kind == IrValueKind::ConstInt && cv->valData == d.val)
+                                        {
+                                            anyCase = true;
+                                            break;
+                                        }
+                                    }
+                                    admit = !anyCase;
+                                }
                                 else
                                 {
-                                    if (sj == 0)
-                                    {
-                                        bool anyCase = false;
-                                        for (u32 j = 2; j + 1 < term->nops; j += 2)
-                                        {
-                                            IrValue* cv = term->ops[j];
-                                            if (cv->kind == IrValueKind::ConstInt && cv->valData == d.val)
-                                            {
-                                                anyCase = true;
-                                                break;
-                                            }
-                                        }
-                                        admit = !anyCase;
-                                    }
-                                    else
-                                    {
-                                        u32 vi = 2 + (sj - 1) * 2;
-                                        IrValue* cv = term->ops[vi];
-                                        if (cv != null && cv->kind == IrValueKind::ConstInt && cv->valData == d.val)
-                                            admit = true;
-                                    }
+                                    u32 vi = 2 + (sj - 1) * 2;
+                                    IrValue* cv = term->ops[vi];
+                                    if (cv != null && cv->kind == IrValueKind::ConstInt && cv->valData == d.val)
+                                        admit = true;
                                 }
-                                break;
-                            },
-                            else => { admit = false; }
-                        }
-                        if (admit && !reachable[sIdx])
-                        {
-                            reachable[sIdx] = true;
-                            changed = true;
-                        }
+                            }
+                            break;
+                        },
+                        else => { admit = false; }
+                    }
+                    if (admit && !reachable[sIdx])
+                    {
+                        reachable[sIdx] = true;
+                        IrBlock* nb = func->blocks[sIdx];
+                        if (nb != null)
+                            for (u32 ii = 0; ii < nb->ninsts; ii++)
+                            {
+                                IrInst* ni2 = nb->insts[ii];
+                                if (ni2 == null) continue;
+                                u32 nidx = iidx.get((usize)ni2);
+                                if (nidx == 0xFFFFFFFF || inq[nidx]) continue;
+                                wl[qt & wmask] = ni2; qt++; inq[nidx] = true;
+                            }
                     }
                 }
             }
         }
+        dealloc<IrInst*>(wl);
+        dealloc<bool>(inq);
+        iidx.deinit();
+        dealloc<IrInst*>(insts);
 
         for (u32 bi = 0; bi < nblocks; bi++)
         {
