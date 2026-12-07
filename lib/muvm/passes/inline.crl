@@ -76,12 +76,34 @@ pub struct InlinePass
     u32 nInlined;
     u32 budget;
     u32 nfuncs;
-    bool* reachSeen;
     bool requireHint;
     /* call-site counts per funcIndex, built lazily on first query and
      * maintained incrementally as calls are inlined — the old
      * countCallsTo rescanned every function for every candidate */
     u32* callCounts;
+    /* Call-graph reachability via Tarjan SCC + bitset closure, built
+     * lazily on first query. The graph mutates as bodies are inlined,
+     * so answers reflect the graph at build time — same staleness class
+     * as dfsOrder/callCounts, and both consumers are heuristic guards
+     * (inlining a cycle is legal, just undesirable), never correctness.
+     * sccId[f] -> component; reachBits[s] has bit t set iff component s
+     * reaches component t (reflexive). */
+    bool sccBuilt;
+    bool sccDirty;
+    u32* sccId;
+    u32 nScc;
+    bool* sccCyclic;
+    u64* reachBits;
+    u32 reachWords;
+    u32* edgeStart;
+    u32* edgeDst;
+    bool* selfLoop;
+    u32* tjIdx;
+    u32* tjLow;
+    u32* tjStack;
+    u32 tjSp;
+    u32 tjNext;
+    bool* tjOn;
 
     InlinePass new(IrContext* ctx, IrModule* modulePtr, u32 maxInsts,
                           bool requireHint)
@@ -95,8 +117,23 @@ pub struct InlinePass
             .nInlined = 0,
             .budget = 1024,
             .nfuncs = modulePtr->nfuncs,
-            .reachSeen = null,
             .requireHint = requireHint,
+            .sccBuilt = false,
+            .sccDirty = false,
+            .sccId = null,
+            .nScc = 0,
+            .sccCyclic = null,
+            .reachBits = null,
+            .reachWords = 0,
+            .edgeStart = null,
+            .edgeDst = null,
+            .selfLoop = null,
+            .tjIdx = null,
+            .tjLow = null,
+            .tjStack = null,
+            .tjSp = 0,
+            .tjNext = 0,
+            .tjOn = null,
             .callCounts = null
         };
     }
@@ -243,32 +280,225 @@ pub struct InlinePass
         return false;
     }
 
-    bool reaches(IrFunc* from, IrFunc* target)
+    // Tarjan SCC over the funcIndex call graph, then bitset transitive
+    // closure on the condensation DAG. Tarjan emits components in
+    // reverse topological order (sinks first), so numbering them in
+    // emission order makes every condensation edge point to a smaller
+    // id — the closure DP then runs s = 0..nScc-1 with successors
+    // already finalized.
+    void tjVisit(u32 v)
     {
-        u32 fi = self.funcIndex(from);
-        if (fi == NO_FUNC || self.reachSeen[fi]) return false;
-        self.reachSeen[fi] = true;
-        if (from == target) return true;
-        for (u32 bi = 0; bi < from->nblocks; bi++)
+        self.tjIdx[v] = self.tjNext;
+        self.tjLow[v] = self.tjNext;
+        self.tjNext++;
+        self.tjStack[self.tjSp++] = v;
+        self.tjOn[v] = true;
+        u32 s = self.edgeStart[v];
+        u32 e = self.edgeStart[v + 1];
+        for (u32 k = s; k < e; k++)
         {
-            IrBlock* bb = from->blocks[bi];
-            for (u32 ii = 0; ii < bb->ninsts; ii++)
+            u32 w = self.edgeDst[k];
+            if (self.tjIdx[w] == 0xFFFFFFFF)
             {
-                IrInst* inst = bb->insts[ii];
-                if (inst->opcode != IrOpcode::Call || inst->nops < 1) continue;
-                IrValue* cv = inst->ops[0];
-                if (cv == null || cv->kind != IrValueKind::Func) continue;
-                if (self.reaches((IrFunc*)cv, target)) return true;
+                self.tjVisit(w);
+                if (self.tjLow[w] < self.tjLow[v]) self.tjLow[v] = self.tjLow[w];
+            }
+            else if (self.tjOn[w] && self.tjIdx[w] < self.tjLow[v])
+            {
+                self.tjLow[v] = self.tjIdx[w];
             }
         }
-        return false;
+        if (self.tjLow[v] == self.tjIdx[v])
+        {
+            u32 cnt = 0;
+            u32 w;
+            loop {
+                w = self.tjStack[--self.tjSp];
+                self.tjOn[w] = false;
+                self.sccId[w] = self.nScc;
+                cnt++;
+                if (w == v) break;
+            }
+            if (cnt > 1 || self.selfLoop[v]) self.sccCyclic[self.nScc] = true;
+            self.nScc++;
+        }
+    }
+
+    void ensureScc()
+    {
+        if (self.sccBuilt && !self.sccDirty) return;
+        self.sccDirty = false;
+        self.freeScc();
+        self.sccBuilt = true;
+        u32 n = self.nfuncs;
+        if (n == 0) return;
+        self.edgeStart = alloc<u32>((usize)(n + 1));
+        self.sccId = alloc<u32>((usize)n);
+        self.selfLoop = alloc<bool>((usize)n);
+        self.tjIdx = alloc<u32>((usize)n);
+        self.tjLow = alloc<u32>((usize)n);
+        self.tjStack = alloc<u32>((usize)n);
+        self.tjOn = alloc<bool>((usize)n);
+        if (self.edgeStart == null || self.sccId == null || self.selfLoop == null ||
+            self.tjIdx == null || self.tjLow == null || self.tjStack == null || self.tjOn == null)
+            return;
+        for (u32 i = 0; i <= n; i++) self.edgeStart[i] = 0;
+        for (u32 i = 0; i < n; i++)
+        {
+            self.sccId[i] = 0xFFFFFFFF;
+            self.selfLoop[i] = false;
+            self.tjIdx[i] = 0xFFFFFFFF;
+            self.tjLow[i] = 0;
+            self.tjOn[i] = false;
+        }
+        self.tjSp = 0;
+        self.tjNext = 0;
+        self.nScc = 0;
+        // count out-edges per func
+        for (u32 fi = 0; fi < self.modd->nfuncs; fi++)
+        {
+            IrFunc* f = self.modd->funcs[fi];
+            if (f == null || f->isExtern) continue;
+            for (u32 bi = 0; bi < f->nblocks; bi++)
+            {
+                IrBlock* bb = f->blocks[bi];
+                for (u32 ii = 0; ii < bb->ninsts; ii++)
+                {
+                    IrInst* inst = bb->insts[ii];
+                    if (inst->opcode != IrOpcode::Call || inst->nops < 1) continue;
+                    IrValue* cv = inst->ops[0];
+                    if (cv == null || cv->kind != IrValueKind::Func) continue;
+                    u32 ti = self.funcIndex((IrFunc*)cv);
+                    if (ti == NO_FUNC) continue;
+                    if (ti == fi) { self.selfLoop[fi] = true; continue; }
+                    self.edgeStart[fi + 1]++;
+                }
+            }
+        }
+        for (u32 i = 0; i < n; i++) self.edgeStart[i + 1] += self.edgeStart[i];
+        u32 nedge = self.edgeStart[n];
+        self.edgeDst = alloc<u32>((usize)(nedge > 0 ? nedge : 1));
+        if (self.edgeDst == null) return;
+        u32* fill = alloc<u32>((usize)n);
+        if (fill == null) { dealloc<u32>(self.edgeDst); self.edgeDst = null; return; }
+        for (u32 i = 0; i < n; i++) fill[i] = self.edgeStart[i];
+        for (u32 fi = 0; fi < self.modd->nfuncs; fi++)
+        {
+            IrFunc* f = self.modd->funcs[fi];
+            if (f == null || f->isExtern) continue;
+            for (u32 bi = 0; bi < f->nblocks; bi++)
+            {
+                IrBlock* bb = f->blocks[bi];
+                for (u32 ii = 0; ii < bb->ninsts; ii++)
+                {
+                    IrInst* inst = bb->insts[ii];
+                    if (inst->opcode != IrOpcode::Call || inst->nops < 1) continue;
+                    IrValue* cv = inst->ops[0];
+                    if (cv == null || cv->kind != IrValueKind::Func) continue;
+                    u32 ti = self.funcIndex((IrFunc*)cv);
+                    if (ti == NO_FUNC || ti == fi) continue;
+                    self.edgeDst[fill[fi]++] = ti;
+                }
+            }
+        }
+        dealloc<u32>(fill);
+        self.sccCyclic = alloc<bool>((usize)(n > 0 ? n : 1));
+        if (self.sccCyclic != null)
+            for (u32 i = 0; i < n; i++) self.sccCyclic[i] = false;
+        for (u32 i = 0; i < n; i++)
+            if (self.tjIdx[i] == 0xFFFFFFFF) self.tjVisit(i);
+        // condensation reachability: reachBits[s] = bitset over scc ids.
+        // Tarjan emits sinks first, so condensation edges always point
+        // to smaller ids — an ascending scc pass finalizes each row.
+        self.reachWords = (self.nScc + 63) / 64;
+        self.reachBits = alloc<u64>((usize)(self.nScc * self.reachWords));
+        u32* sstart = alloc<u32>((usize)(self.nScc + 1));
+        if (self.reachBits == null || self.sccCyclic == null || sstart == null) {
+            if (sstart != null) dealloc<u32>(sstart);
+            return;
+        }
+        for (u32 i = 0; i <= self.nScc; i++) sstart[i] = 0;
+        for (u32 v = 0; v < n; v++)
+        {
+            u32 sv = self.sccId[v];
+            if (sv == 0xFFFFFFFF) continue;
+            u32 s = self.edgeStart[v];
+            u32 e = self.edgeStart[v + 1];
+            for (u32 k = s; k < e; k++)
+            {
+                u32 st = self.sccId[self.edgeDst[k]];
+                if (st == 0xFFFFFFFF || st == sv) continue;
+                sstart[sv + 1]++;
+            }
+        }
+        for (u32 i = 0; i < self.nScc; i++) sstart[i + 1] += sstart[i];
+        u32 snedge = sstart[self.nScc];
+        u32* sdst = alloc<u32>((usize)(snedge > 0 ? snedge : 1));
+        if (sdst == null) { dealloc<u32>(sstart); return; }
+        u32* sfill = alloc<u32>((usize)self.nScc);
+        if (sfill == null) { dealloc<u32>(sstart); dealloc<u32>(sdst); return; }
+        for (u32 i = 0; i < self.nScc; i++) sfill[i] = sstart[i];
+        for (u32 v = 0; v < n; v++)
+        {
+            u32 sv = self.sccId[v];
+            if (sv == 0xFFFFFFFF) continue;
+            u32 s = self.edgeStart[v];
+            u32 e = self.edgeStart[v + 1];
+            for (u32 k = s; k < e; k++)
+            {
+                u32 st = self.sccId[self.edgeDst[k]];
+                if (st == 0xFFFFFFFF || st == sv) continue;
+                sdst[sfill[sv]++] = st;
+            }
+        }
+        dealloc<u32>(sfill);
+        for (u32 i = 0; i < (u32)(self.nScc * self.reachWords); i++) self.reachBits[i] = 0;
+        for (u32 sv = 0; sv < self.nScc; sv++)
+        {
+            self.reachBits[sv * self.reachWords + (sv >> 6)] |= ((u64)1 << (u64)(sv & 63));
+            u32 s = sstart[sv];
+            u32 e = sstart[sv + 1];
+            for (u32 k = s; k < e; k++)
+            {
+                u32 st = sdst[k];
+                for (u32 w = 0; w < self.reachWords; w++)
+                    self.reachBits[sv * self.reachWords + w] |= self.reachBits[st * self.reachWords + w];
+            }
+        }
+        dealloc<u32>(sstart);
+        dealloc<u32>(sdst);
+    }
+
+    void freeScc()
+    {
+        if (self.sccId != null) dealloc<u32>(self.sccId);
+        if (self.sccCyclic != null) dealloc<bool>(self.sccCyclic);
+        if (self.reachBits != null) dealloc<u64>(self.reachBits);
+        if (self.edgeStart != null) dealloc<u32>(self.edgeStart);
+        if (self.edgeDst != null) dealloc<u32>(self.edgeDst);
+        if (self.selfLoop != null) dealloc<bool>(self.selfLoop);
+        if (self.tjIdx != null) dealloc<u32>(self.tjIdx);
+        if (self.tjLow != null) dealloc<u32>(self.tjLow);
+        if (self.tjStack != null) dealloc<u32>(self.tjStack);
+        if (self.tjOn != null) dealloc<bool>(self.tjOn);
+        self.sccId = null; self.sccCyclic = null; self.reachBits = null;
+        self.edgeStart = null; self.edgeDst = null; self.selfLoop = null;
+        self.tjIdx = null; self.tjLow = null; self.tjStack = null; self.tjOn = null;
     }
 
     bool callGraphReaches(IrFunc* from, IrFunc* target)
     {
-        if (self.reachSeen == null) return true;
-        for (u32 i = 0; i < self.nfuncs; i++) self.reachSeen[i] = false;
-        return self.reaches(from, target);
+        self.ensureScc();
+        if (self.reachBits == null || self.sccId == null) return true;
+        u32 fi = self.funcIndex(from);
+        u32 ti = self.funcIndex(target);
+        // matches the old reaches(): unknown funcs are dead ends (false),
+        // only a missing table stays conservatively true
+        if (fi == NO_FUNC || ti == NO_FUNC) return false;
+        u32 si = self.sccId[fi];
+        u32 ti2 = self.sccId[ti];
+        if (si == 0xFFFFFFFF || ti2 == 0xFFFFFFFF) return false;
+        return ((self.reachBits[si * self.reachWords + (ti2 >> 6)] >> (u64)(ti2 & 63)) & (u64)1) != (u64)0;
     }
 
     // A callee that participates in any cycle is left alone. Inlining a
@@ -277,20 +507,16 @@ pub struct InlinePass
     // caller-only recursion test missed mutual cycles.
     bool calleeIsRecursive(IrFunc* callee)
     {
-        for (u32 bi = 0; bi < callee->nblocks; bi++)
-        {
-            IrBlock* bb = callee->blocks[bi];
-            for (u32 ii = 0; ii < bb->ninsts; ii++)
-            {
-                IrInst* inst = bb->insts[ii];
-                if (inst->opcode != IrOpcode::Call || inst->nops < 1) continue;
-                IrValue* cv = inst->ops[0];
-                if (cv == null || cv->kind != IrValueKind::Func) continue;
-                if ((IrFunc*)cv == callee) return true;
-                if (self.callGraphReaches((IrFunc*)cv, callee)) return true;
-            }
-        }
-        return false;
+        // "some call inside callee can reach callee again" == callee's
+        // SCC is cyclic (size > 1 or self-loop). O(1) after ensureScc —
+        // the old form ran a full graph DFS per call instruction.
+        self.ensureScc();
+        if (self.sccId == null || self.sccCyclic == null) return false;
+        u32 ci = self.funcIndex(callee);
+        if (ci == NO_FUNC) return false;
+        u32 si = self.sccId[ci];
+        if (si == 0xFFFFFFFF || si >= self.nScc) return false;
+        return self.sccCyclic[si];
     }
 
     bool eligible(IrFunc* caller, IrFunc* callee, IrInst* call)
@@ -675,10 +901,9 @@ pub struct InlinePass
     {
         if (self.modd == null || self.ctx == null || self.modd->nfuncs == 0) return false;
         self.nfuncs = self.modd->nfuncs;
-        self.reachSeen = alloc<bool>((usize)self.nfuncs);
         bool* seen = alloc<bool>((usize)self.nfuncs);
         u32* order = alloc<u32>((usize)self.nfuncs);
-        for (u32 i = 0; i < self.nfuncs; i++) { seen[i] = false; self.reachSeen[i] = false; }
+        for (u32 i = 0; i < self.nfuncs; i++) seen[i] = false;
         u32 norder = 0;
         for (u32 i = 0; i < self.nfuncs; i++)
             if (!seen[i]) self.dfsOrder(i, seen, order, &norder);
@@ -710,6 +935,7 @@ pub struct InlinePass
                         if (!self.eligible(f, callee, inst)) continue;
                         if (!self.inlineCall(f, bb, inst, callee)) continue;
                         self.noteInlined(callee);
+                        self.sccDirty = true;
                         changed = true;
                         progress = true;
                         break;
@@ -721,8 +947,9 @@ pub struct InlinePass
 
         dealloc<bool>(seen);
         dealloc<u32>(order);
-        dealloc<bool>(self.reachSeen);
-        self.reachSeen = null;
+        self.freeScc();
+        self.sccBuilt = false;
+        self.sccDirty = false;
         if (self.callCounts != null) dealloc<u32>(self.callCounts);
         self.callCounts = null;
         self.fidx.deinit();
