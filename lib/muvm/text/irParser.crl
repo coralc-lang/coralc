@@ -81,6 +81,20 @@ pub struct IrParser
     // instruction's trailing metadata is parsed so `!exhaustive` is
     // attached exactly once (see parseInstruction).
     bool switchNoDefault;
+
+    // Forward/self type references: `struct @name` / `union @name` that
+    // does not resolve yet yields a sentinel IrType; fwdTypes/fwdNames
+    // record the pending name, patched by resolveTypeSentinels once the
+    // decl exists. Recursive struct types cannot be ordered away — the
+    // text format needs identified forward references for them.
+    IrType** fwdTypes;
+    str* fwdNames;
+    u32 numFwd;
+    u32 capFwd;
+    // monotonic serial for sentinel widths — sentinels must never compare
+    // equal under irTypeEqual or tyPtr/tyArray dedup collapses distinct
+    // forward refs onto the first interned wrapper
+    u32 fwdSerial;
 }
 
 struct NumToken
@@ -147,7 +161,12 @@ pub IrParser new(IrContext* ctx)
         .currentFunc = null,
         .currentBlock = null,
         .currentModule = null,
-        .switchNoDefault = false
+        .switchNoDefault = false,
+        .fwdTypes = null,
+        .fwdNames = null,
+        .numFwd = 0,
+        .capFwd = 0,
+        .fwdSerial = 0
     };
 }
 
@@ -164,6 +183,10 @@ pub void destroy(IrParser* p)
     for (u32 i = 0; i < p->numFixs; i++)
         dealloc<u8>((u8*)p->fixups[i].name.ptr);
     if (p->fixups) dealloc<Fixup>(p->fixups);
+    for (u32 i = 0; i < p->numFwd; i++)
+        dealloc<u8>((u8*)p->fwdNames[i].ptr);
+    if (p->fwdNames) dealloc<str>(p->fwdNames);
+    if (p->fwdTypes) dealloc<IrType*>(p->fwdTypes);
     if (p->errMsg.len > 0) dealloc<u8>((u8*)p->errMsg.ptr);
 }
 
@@ -339,11 +362,25 @@ str takeIdent(IrParser* p)
     return str::fromParts(p->input.ptr + start, p->pos - start);
 }
 
+bool isDigitsFrom(str w, usize start)
+{
+    if (w.len <= start) return false;
+    for (usize i = start; i < w.len; i++)
+    {
+        u8 c = (u8)w.ptr[i];
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
 bool isTypeWord(str w)
 {
     return w.equals("void") || w.equals("i1") || w.equals("i8") || w.equals("i16") ||
            w.equals("i32") || w.equals("i64") || w.equals("f16") || w.equals("bf16") ||
            w.equals("f32") || w.equals("f64") ||
+           // generic-width spellings the printer emits (`i128`, `f80`)
+           (w.len > 1 && (u8)w.ptr[0] == 'i' && isDigitsFrom(w, 1)) ||
+           (w.len > 1 && (u8)w.ptr[0] == 'f' && isDigitsFrom(w, 1)) ||
            w.equals("ptr") || w.equals("array") || w.equals("vector") ||
            w.equals("func") || w.equals("struct") || w.equals("union");
 }
@@ -491,6 +528,24 @@ IrType* parseType(IrParser* p);
 IrType* parseTypeAfter(IrParser* p, str w)
 {
     if (w.equals("void")) return p->ctx->tyVoid();
+    // generic-width spellings: the printer emits `i<width>` for every int
+    // and `f<width>` for non-named floats, so accept any width
+    if (w.len > 1 && isDigitsFrom(w, 1))
+    {
+        u8 k = (u8)w.ptr[0];
+        if (k == 'i' || k == 'f')
+        {
+            u32 width = 0;
+            for (usize i = 1; i < w.len; i++)
+                width = width * 10 + (u32)((u8)w.ptr[i] - (u8)'0');
+            if (width > 0)
+            {
+                if (k == 'i') return p->ctx->tyInt(width);
+                return p->ctx->tyGetOrCreate(IrTypeKind::Float, width, null, 0,
+                                             null, null, 0, false, 0);
+            }
+        }
+    }
     if (w.equals("i1")) return p->ctx->tyInt(1);
     if (w.equals("i8")) return p->ctx->tyInt(8);
     if (w.equals("i16")) return p->ctx->tyInt(16);
@@ -612,7 +667,7 @@ IrType* parseTypeAfter(IrParser* p, str w)
                     }
                 }
             }
-            if (!st) { parseError(p, "unknown struct type"); return null; }
+            if (!st) return forwardTypeRef(p, name, false);
             return p->ctx->tyStruct(st);
         }
         if (p->cur == '{')
@@ -699,7 +754,7 @@ IrType* parseTypeAfter(IrParser* p, str w)
                     }
                 }
             }
-            if (!st) { parseError(p, "unknown union type"); return null; }
+            if (!st) return forwardTypeRef(p, name, true);
             return st->irType;
         }
         if (p->cur == '{')
@@ -2684,6 +2739,120 @@ void parseFuncDecl(IrParser* p)
     resolveFuncFixups(p);
 }
 
+/* `struct @name` / `union @name` that misses the module side table may be
+ * a forward or self reference (recursive types cannot be declaration-
+ * ordered). Return a per-name sentinel IrType and queue the name; every
+ * interned type slot that ends up pointing at the sentinel is rewritten
+ * to the real type once its decl parses (see resolveTypeSentinels). */
+IrType* forwardTypeRef(IrParser* p, str name, bool isUnion)
+{
+    for (u32 i = 0; i < p->numFwd; i++)
+        if (p->fwdNames[i].equals(name)) return p->fwdTypes[i];
+    if (p->numFwd >= p->capFwd)
+    {
+        u32 nc = p->capFwd == 0 ? 8 : p->capFwd * 2;
+        IrType** nt = alloc<IrType*>((usize)nc);
+        str* nn = alloc<str>((usize)nc);
+        if (nt == null || nn == null)
+        {
+            if (nt != null) dealloc<IrType*>(nt);
+            if (nn != null) dealloc<str>(nn);
+            parseError(p, "out of memory");
+            return null;
+        }
+        for (u32 i = 0; i < p->numFwd; i++)
+        {
+            nt[i] = p->fwdTypes[i];
+            nn[i] = p->fwdNames[i];
+        }
+        if (p->fwdTypes != null) dealloc<IrType*>(p->fwdTypes);
+        if (p->fwdNames != null) dealloc<str>(p->fwdNames);
+        p->fwdTypes = nt;
+        p->fwdNames = nn;
+        p->capFwd = nc;
+    }
+    IrType* s = alloc<IrType>((usize)1);
+    if (s == null)
+    {
+        parseError(p, "out of memory");
+        return null;
+    }
+    p->fwdSerial += 1;
+    *s = IrType {
+        .kind = IrTypeKind::Struct,
+        // absurd width keeps irTypeEqual from ever matching a real type
+        .width = 0x40000000 + p->fwdSerial,
+        .elem = null,
+        .count = isUnion ? 1 : 0,
+        .ret = null,
+        .params = null,
+        .nparams = 0,
+        .isVararg = false,
+        .align = 0,
+        .tflags = 0
+    };
+    p->fwdTypes[p->numFwd] = s;
+    p->fwdNames[p->numFwd] = dupStr(name);
+    p->numFwd += 1;
+    return s;
+}
+
+/* Rewrite every interned-type reference to a resolved sentinel. Runs after
+ * each type decl so mutual recursion settles as soon as the last member
+ * parses; unresolved names stay queued and are reported by the caller. */
+void resolveTypeSentinels(IrParser* p)
+{
+    if (p->numFwd == 0 || p->currentModule == null) return;
+    u32 wpos = 0;
+    for (u32 i = 0; i < p->numFwd; i++)
+    {
+        IrStructType* st = null;
+        for (u32 j = 0; j < p->currentModule->nstructs; j++)
+        {
+            IrStructType* cand = p->currentModule->structs[j];
+            if (cand != null && cand->name.equals(p->fwdNames[i]))
+            {
+                st = cand;
+                break;
+            }
+        }
+        IrType* sent = p->fwdTypes[i];
+        if (st == null || st->irType == null ||
+            (st->irType->kind == IrTypeKind::Union) != (sent->count != 0))
+        {
+            p->fwdTypes[wpos] = p->fwdTypes[i];
+            p->fwdNames[wpos] = p->fwdNames[i];
+            wpos += 1;
+            continue;
+        }
+        IrType* real = st->irType;
+        // the sentinel is always a leaf: it only ever sits in a direct
+        // elem/ret/param slot of an interned type, so one sweep fixes all
+        // wrappers (ptr/array/func/anon-struct) that consumed it
+        for (u32 k = 0; k < p->ctx->ntypes; k++)
+        {
+            IrType* t = p->ctx->types[k];
+            if (t == null) continue;
+            if (t->elem == sent) t->elem = real;
+            if (t->ret == sent) t->ret = real;
+            if (t->params != null)
+                for (u32 q = 0; q < t->nparams; q++)
+                    if (t->params[q] == sent) t->params[q] = real;
+        }
+        // decl field lists may be distinct arrays from the interned params
+        for (u32 j = 0; j < p->currentModule->nstructs; j++)
+        {
+            IrStructType* cand = p->currentModule->structs[j];
+            if (cand == null || cand->fieldTypes == null) continue;
+            for (u32 q = 0; q < cand->nfields; q++)
+                if (cand->fieldTypes[q] == sent) cand->fieldTypes[q] = real;
+        }
+        dealloc<IrType>(sent);
+        dealloc<u8>((u8*)p->fwdNames[i].ptr);
+    }
+    p->numFwd = wpos;
+}
+
 void parseTypeDecl(IrParser* p)
 {
     skipWs(p);
@@ -3232,6 +3401,7 @@ pub IrModule* parseModule(IrParser* p, str text)
         {
             takeIdent(p);
             parseTypeDecl(p);
+            if (!p->hadError) resolveTypeSentinels(p);
         }
         else if (w.equals("global"))
         {
@@ -3264,6 +3434,12 @@ pub IrModule* parseModule(IrParser* p, str text)
         else { parseError(p, "expected declaration"); break; }
     }
     if (p->hadError) return null;
+    resolveTypeSentinels(p);
+    if (p->numFwd > 0)
+    {
+        parseError(p, "unknown struct or union type");
+        return null;
+    }
     resolveModuleFixups(p);
     if (p->hadError) return null;
     return p->currentModule;
